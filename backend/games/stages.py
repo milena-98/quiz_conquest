@@ -139,7 +139,7 @@ def _validate_stage_data(game):
     ).exists():
         raise _error('inconsistent_state', 'A city-capture round cannot remain unfinished after attack stages begin.')
     if Round.objects.filter(game=game, status__in=(Round.PENDING, Round.ACTIVE)).exclude(
-        round_type=Round.CITY_CAPTURE,
+        round_type__in=(Round.CITY_CAPTURE, Round.BONUS),
     ).exclude(stage_turn__isnull=False).exists():
         raise _error('inconsistent_state', 'An unfinished attack round is missing its planned position.')
     return players, stages

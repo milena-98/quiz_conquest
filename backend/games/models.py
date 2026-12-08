@@ -23,12 +23,14 @@ class Game(models.Model):
     # Keep the older M03 constant usable while storing the M05 status value.
     IN_PROGRESS = ACTIVE
     FINISHED = 'finished'
+    COMPLETED = 'completed'
     CANCELLED = 'cancelled'
 
     STATUS_CHOICES = [
         (WAITING, 'Waiting'),
         (ACTIVE, 'Active'),
         (FINISHED, 'Finished'),
+        (COMPLETED, 'Completed'),
         (CANCELLED, 'Cancelled'),
     ]
 
@@ -48,6 +50,10 @@ class Game(models.Model):
     def save(self, *args, **kwargs):
         if self.pk:
             previous_status = Game.objects.filter(pk=self.pk).values_list('status', flat=True).first()
+            if previous_status == self.COMPLETED and self.status != self.COMPLETED:
+                raise ValidationError({'status': 'A completed game cannot be reopened.'})
+            if previous_status == self.ACTIVE and self.status == self.COMPLETED:
+                raise ValidationError({'status': 'Use the game finalization operation to complete a game.'})
             if previous_status != self.ACTIVE and self.status == self.ACTIVE:
                 raise ValidationError({'status': 'Use the game initialization operation to activate a game.'})
             if self.status == self.WAITING and (
@@ -157,7 +163,7 @@ class GamePlayer(models.Model):
             original = None
             if self.pk:
                 original = GamePlayer.objects.select_for_update().filter(pk=self.pk).values(
-                    'game_id', 'user_id', 'color', 'player_order', 'is_active',
+                    'game_id', 'user_id', 'color', 'player_order', 'is_active', 'score',
                 ).first()
                 if original is None or original['game_id'] != original_game_id:
                     raise ValidationError('The player changed concurrently; reload and retry.')
@@ -174,6 +180,11 @@ class GamePlayer(models.Model):
                 if game_id in locked_games
             ):
                 raise ValidationError('Players cannot be added or changed after game initialization.')
+            if original and original['score'] != self.score and (
+                game.status == Game.COMPLETED
+                or GameFinalization.objects.filter(game_id=game.pk, status=GameFinalization.BONUS_PENDING).exists()
+            ):
+                raise ValidationError({'score': 'Scores cannot change during or after game finalization.'})
             self._validate_territory_relationships()
             return super().save(*args, **kwargs)
 
@@ -363,11 +374,13 @@ class Round(models.Model):
     CITY_CAPTURE = 'city_capture'
     BATTLE = 'battle'
     CAPITAL_ATTACK = 'capital_attack'
+    BONUS = 'bonus'
     LEGACY_QUIZ = 'quiz'
     ROUND_TYPE_CHOICES = [
         (CITY_CAPTURE, 'City Capture'),
         (BATTLE, 'Battle'),
         (CAPITAL_ATTACK, 'Capital Attack'),
+        (BONUS, 'Bonus'),
         (LEGACY_QUIZ, 'Legacy Quiz'),
     ]
 
@@ -440,6 +453,13 @@ class Round(models.Model):
         on_delete=models.PROTECT,
         related_name='round',
     )
+    finalization = models.OneToOneField(
+        'GameFinalization',
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name='bonus_round',
+    )
     started_at = models.DateTimeField(null=True, blank=True)
     finished_at = models.DateTimeField(null=True, blank=True)
     completed_at = models.DateTimeField(null=True, blank=True)
@@ -498,6 +518,41 @@ class Round(models.Model):
             raise ValidationError({'number': 'Round number must be greater than zero.'})
         if self.stage_turn_id and self.round_type not in (self.BATTLE, self.CAPITAL_ATTACK):
             raise ValidationError({'stage_turn': 'Only an attack round can occupy a stage position.'})
+        if self.round_type == self.BONUS:
+            if self.question_type != self.NUMERIC or not self.numeric_question_id or self.choice_question_id:
+                raise ValidationError({'question_type': 'A bonus round must begin with a numeric question.'})
+            if not self.finalization_id or self.finalization.game_id != self.game_id:
+                raise ValidationError({'finalization': 'A bonus round must belong to this game’s finalization.'})
+            if any((self.attacker_id, self.defender_id, self.target_territory_id, self.target_capital_id, self.stage_turn_id)):
+                raise ValidationError('A bonus round cannot change players, territories, or attack plans.')
+            if self.status == self.COMPLETED:
+                if self.completed_at is None or self.finished_at is None:
+                    raise ValidationError({'completed_at': 'A completed bonus needs completion timestamps.'})
+                if self.winner_id and self.resolved_first_id != self.winner_id:
+                    raise ValidationError({'winner': 'Bonus winner must match the resolved first place.'})
+                if self.resolved_second_id or self.runner_up_id:
+                    raise ValidationError('A bonus round resolves first place only.')
+                if self.winner_id is None and self.completion_reason not in (
+                    self.REASON_NO_WINNER_QUESTION_LIMIT,
+                    self.REASON_NO_WINNER_BANK_EXHAUSTED,
+                ):
+                    raise ValidationError({'completion_reason': 'An undecided bonus needs a reason.'})
+                if self.winner_id and self.completion_reason:
+                    raise ValidationError({'completion_reason': 'A decided bonus cannot have an incomplete reason.'})
+                if self.victory_points_awarded != (5 if self.winner_id else 0):
+                    raise ValidationError({'victory_points_awarded': 'A bonus winner receives five points.'})
+                if self.winner_id and (
+                    self.winner_score_before is None
+                    or self.winner_score_after != self.winner_score_before + self.victory_points_awarded
+                ):
+                    raise ValidationError({'winner_score_after': 'Bonus score snapshots must match the award.'})
+                if not self.winner_id and (self.winner_score_before is not None or self.winner_score_after is not None):
+                    raise ValidationError({'winner_score_before': 'A bonus without a winner cannot receive points.'})
+            elif any((self.winner_id, self.runner_up_id, self.resolved_first_id, self.resolved_second_id, self.completed_at, self.completion_reason, self.victory_points_awarded, self.winner_score_before, self.winner_score_after)):
+                raise ValidationError('Bonus result fields are only set when a bonus is completed.')
+            if self.ranking_places_required not in (None, 1):
+                raise ValidationError({'ranking_places_required': 'A bonus resolves first place only.'})
+            return
 
         if self.round_type in (self.BATTLE, self.CAPITAL_ATTACK):
             if self.question_type != self.CHOICE or not self.choice_question_id or self.numeric_question_id:
@@ -658,6 +713,11 @@ class Round(models.Model):
         return self.questions.filter(status=RoundQuestion.ACTIVE).first() or self.questions.order_by('-sequence').first()
 
     def save(self, *args, **kwargs):
+        if self.game_id and Game.objects.filter(pk=self.game_id, status=Game.COMPLETED).exists():
+            raise ValidationError('A completed game cannot accept round changes.')
+        if self.game_id and GameFinalization.objects.filter(game_id=self.game_id).exists():
+            if self.round_type != self.BONUS or self.finalization_id is None:
+                raise ValidationError('Only the fixed bonus round may change during finalization.')
         if self.pk:
             previous = Round.objects.filter(pk=self.pk).first()
             if previous:
@@ -681,6 +741,13 @@ class Round(models.Model):
                     for field in ('free_territories_at_start', 'ranking_places_required')
                 ):
                     raise ValidationError('An active city-capture round must already have its start snapshots.')
+                if previous.round_type == self.BONUS or self.round_type == self.BONUS:
+                    immutable_bonus_fields = (
+                        'game_id', 'number', 'round_type', 'question_type', 'numeric_question_id',
+                        'choice_question_id', 'finalization_id', 'ranking_places_required',
+                    )
+                    if any(getattr(previous, field) != getattr(self, field) for field in immutable_bonus_fields):
+                        raise ValidationError('A bonus round’s source and finalization cannot change after creation.')
                 if previous.status == self.COMPLETED and any(
                     getattr(previous, field) != getattr(self, field)
                     for field in (
@@ -707,12 +774,12 @@ class Round(models.Model):
                         raise ValidationError('A completed battle result is immutable.')
         elif self.status != self.PENDING:
             raise ValidationError({'status': 'A round must be created as pending.'})
-        if self.round_type in (self.CITY_CAPTURE, self.BATTLE, self.CAPITAL_ATTACK):
+        if self.round_type in (self.CITY_CAPTURE, self.BATTLE, self.CAPITAL_ATTACK, self.BONUS):
             self.full_clean(validate_constraints=False)
         return super().save(*args, **kwargs)
 
     def delete(self, *args, **kwargs):
-        if self.round_type in (self.CITY_CAPTURE, self.BATTLE, self.CAPITAL_ATTACK):
+        if self.round_type in (self.CITY_CAPTURE, self.BATTLE, self.CAPITAL_ATTACK, self.BONUS):
             raise ValidationError('Resolved game rounds are historical records and cannot be deleted individually.')
         return super().delete(*args, **kwargs)
 
@@ -814,6 +881,10 @@ class RoundAnswer(models.Model):
         return f'{self.player} answer for Round {self.round.number}'
 
     def save(self, *args, **kwargs):
+        if self.round_id and Game.objects.filter(pk=self.round.game_id, status=Game.COMPLETED).exists():
+            raise ValidationError('A completed game cannot accept answer changes.')
+        if self.round_id and GameFinalization.objects.filter(game_id=self.round.game_id).exists() and self.round.round_type != Round.BONUS:
+            raise ValidationError('Only bonus answers are accepted during finalization.')
         if self.round_question_id and self.pk:
             raise ValidationError('An accepted answer cannot be changed.')
         if self.round_question_id:
@@ -908,7 +979,7 @@ class RoundQuestion(models.Model):
             raise ValidationError({'sequence': 'A round may contain one to three questions.'})
         if self.round_id and self.game_id != self.round.game_id:
             raise ValidationError({'game': 'Question and round must belong to the same game.'})
-        if self.round_id and self.round.round_type not in (Round.CITY_CAPTURE, Round.BATTLE, Round.CAPITAL_ATTACK):
+        if self.round_id and self.round.round_type not in (Round.CITY_CAPTURE, Round.BATTLE, Round.CAPITAL_ATTACK, Round.BONUS):
             raise ValidationError({'round': 'Round questions require a supported game round.'})
         if not self.question_text_snapshot.strip():
             raise ValidationError({'question_text_snapshot': 'Question text cannot be empty.'})
@@ -945,6 +1016,10 @@ class RoundQuestion(models.Model):
                 raise ValidationError({'options': 'An active choice question needs four snapshots and exactly one correct option.'})
 
     def save(self, *args, **kwargs):
+        if self.game_id and Game.objects.filter(pk=self.game_id, status=Game.COMPLETED).exists():
+            raise ValidationError('A completed game cannot accept question changes.')
+        if self.game_id and GameFinalization.objects.filter(game_id=self.game_id).exists() and self.round.round_type != Round.BONUS:
+            raise ValidationError('Only bonus questions may be created during finalization.')
         if self.pk:
             previous = RoundQuestion.objects.filter(pk=self.pk).first()
             if previous:
@@ -1143,6 +1218,11 @@ class Territory(models.Model):
             raise ValidationError({'slug': 'Use lowercase ASCII letters, numbers, and single hyphens.'})
 
     def save(self, *args, **kwargs):
+        if self.game_id and (
+            Game.objects.filter(pk=self.game_id, status=Game.COMPLETED).exists()
+            or GameFinalization.objects.filter(game_id=self.game_id).exists()
+        ):
+            raise ValidationError('Territories cannot change during or after game finalization.')
         self.name = normalize_territory_name(self.name)
         self.slug = normalize_territory_slug(self.slug)
         self.name_key = territory_name_key(self.name)
@@ -1208,6 +1288,11 @@ class Capital(models.Model):
                 raise ValidationError(errors)
 
     def save(self, *args, **kwargs):
+        if self.territory_id and (
+            Game.objects.filter(pk=self.territory.game_id, status=Game.COMPLETED).exists()
+            or GameFinalization.objects.filter(game_id=self.territory.game_id).exists()
+        ):
+            raise ValidationError('Capitals cannot change during or after game finalization.')
         self.full_clean()
         return super().save(*args, **kwargs)
 
@@ -1315,6 +1400,8 @@ class TerritoryCaptureRight(models.Model):
             raise ValidationError({'status': 'Invalid capture right status.'})
 
     def save(self, *args, **kwargs):
+        if self.game_id and GameFinalization.objects.filter(game_id=self.game_id).exists():
+            raise ValidationError('Territory capture rights cannot change during or after game finalization.')
         if self.pk:
             previous = TerritoryCaptureRight.objects.filter(pk=self.pk).first()
             if previous:
@@ -1359,3 +1446,137 @@ def territories_for_player(player):
 
 def capital_for_player(player):
     return Capital.objects.select_related('territory', 'territory__game').filter(player=player).first()
+
+
+class GameFinalization(models.Model):
+    BONUS_PENDING = 'bonus_pending'
+    COMPLETED_WINNER = 'completed_winner'
+    COMPLETED_TIE = 'completed_tie'
+    STATUS_CHOICES = [
+        (BONUS_PENDING, 'Bonus pending'),
+        (COMPLETED_WINNER, 'Completed with winner'),
+        (COMPLETED_TIE, 'Completed tie'),
+    ]
+
+    REASON_UNIQUE_LEADER = 'unique_leader'
+    REASON_BONUS_WINNER = 'bonus_winner'
+    REASON_BONUS_QUESTION_LIMIT = 'bonus_question_limit'
+    REASON_BONUS_BANK_EXHAUSTED = 'bonus_bank_exhausted'
+    REASON_CHOICES = [
+        (REASON_UNIQUE_LEADER, 'Unique leader'),
+        (REASON_BONUS_WINNER, 'Bonus winner'),
+        (REASON_BONUS_QUESTION_LIMIT, 'Bonus question limit without winner'),
+        (REASON_BONUS_BANK_EXHAUSTED, 'Bonus question bank exhausted without winner'),
+    ]
+
+    game = models.OneToOneField(Game, on_delete=models.PROTECT, related_name='finalization')
+    status = models.CharField(max_length=24, choices=STATUS_CHOICES)
+    winner = models.ForeignKey(
+        GamePlayer, null=True, blank=True, on_delete=models.PROTECT,
+        related_name='game_finalizations_won',
+    )
+    reason = models.CharField(max_length=32, choices=REASON_CHOICES, blank=True)
+    created_at = models.DateTimeField(default=timezone.now)
+    completed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=(
+                    Q(status='bonus_pending', winner__isnull=True, completed_at__isnull=True)
+                    | Q(status='completed_winner', winner__isnull=False, completed_at__isnull=False)
+                    | Q(status='completed_tie', winner__isnull=True, completed_at__isnull=False)
+                ),
+                name='game_finalization_status_consistent',
+            ),
+        ]
+
+    @property
+    def is_completed(self):
+        return self.status in (self.COMPLETED_WINNER, self.COMPLETED_TIE)
+
+    def clean(self):
+        super().clean()
+        if self.winner_id and self.winner.game_id != self.game_id:
+            raise ValidationError({'winner': 'The winner must belong to the finalized game.'})
+        if self.status == self.BONUS_PENDING and self.reason:
+            raise ValidationError({'reason': 'A pending bonus has no final reason yet.'})
+        if self.status == self.COMPLETED_WINNER and not self.winner_id:
+            raise ValidationError({'winner': 'A completed winner result needs a winner.'})
+        if self.status == self.COMPLETED_TIE and self.winner_id:
+            raise ValidationError({'winner': 'A completed tie cannot have a winner.'})
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            previous = GameFinalization.objects.filter(pk=self.pk).first()
+            if previous:
+                if previous.game_id != self.game_id:
+                    raise ValidationError('A finalization cannot move to another game.')
+                if previous.is_completed:
+                    raise ValidationError('A completed final result is immutable.')
+                if self.status not in (self.BONUS_PENDING, self.COMPLETED_WINNER, self.COMPLETED_TIE):
+                    raise ValidationError({'status': 'Invalid finalization status.'})
+        self.full_clean(validate_constraints=False)
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValidationError('A game finalization is historical and cannot be deleted.')
+
+    def __str__(self):
+        return f'{self.status} for Game #{self.game_id}'
+
+
+class GameFinalLeader(models.Model):
+    finalization = models.ForeignKey(GameFinalization, on_delete=models.PROTECT, related_name='leaders')
+    player = models.ForeignKey(GamePlayer, on_delete=models.PROTECT, related_name='final_leaderships')
+    score_at_start = models.IntegerField()
+
+    class Meta:
+        ordering = ('player__player_order',)
+        constraints = [
+            models.UniqueConstraint(fields=('finalization', 'player'), name='unique_game_final_leader'),
+            models.CheckConstraint(condition=Q(score_at_start__gte=0), name='final_leader_score_nonnegative'),
+        ]
+
+    def clean(self):
+        super().clean()
+        if self.player_id and self.finalization_id and self.player.game_id != self.finalization.game_id:
+            raise ValidationError({'player': 'A final leader must belong to the finalized game.'})
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            raise ValidationError('Initial final leaders are immutable.')
+        self.full_clean(validate_constraints=False)
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValidationError('Initial final leaders are historical records and cannot be deleted.')
+
+
+class GameFinalStanding(models.Model):
+    finalization = models.ForeignKey(GameFinalization, on_delete=models.PROTECT, related_name='standings')
+    player = models.ForeignKey(GamePlayer, on_delete=models.PROTECT, related_name='final_standings')
+    score = models.IntegerField()
+    place = models.PositiveSmallIntegerField()
+
+    class Meta:
+        ordering = ('place', 'player__player_order')
+        constraints = [
+            models.UniqueConstraint(fields=('finalization', 'player'), name='unique_game_final_standing'),
+            models.CheckConstraint(condition=Q(score__gte=0), name='final_standing_score_nonnegative'),
+            models.CheckConstraint(condition=Q(place__gte=1, place__lte=3), name='final_standing_place_one_to_three'),
+        ]
+
+    def clean(self):
+        super().clean()
+        if self.player_id and self.finalization_id and self.player.game_id != self.finalization.game_id:
+            raise ValidationError({'player': 'A final standing must belong to the finalized game.'})
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            raise ValidationError('A persisted final standing is immutable.')
+        self.full_clean(validate_constraints=False)
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValidationError('Final standings are historical records and cannot be deleted.')

@@ -3,6 +3,9 @@ from django.contrib import admin
 from .models import (
     Capital,
     Game,
+    GameFinalization,
+    GameFinalLeader,
+    GameFinalStanding,
     GamePlayer,
     GameStage,
     GameStageTurn,
@@ -40,7 +43,13 @@ class GamePlayerAdmin(admin.ModelAdmin):
 
     def get_readonly_fields(self, request, obj=None):
         if obj and obj.game.has_initialized_state:
-            return ('game', 'user', 'player_order', 'color', 'is_active')
+            fields = ['game', 'user', 'player_order', 'color', 'is_active']
+            if obj.game.status == Game.COMPLETED or GameFinalization.objects.filter(
+                game=obj.game,
+                status=GameFinalization.BONUS_PENDING,
+            ).exists():
+                fields.append('score')
+            return tuple(fields)
         return ()
 
     def has_delete_permission(self, request, obj=None):
@@ -63,7 +72,7 @@ class RoundAdmin(admin.ModelAdmin):
     actions = None
 
     def get_readonly_fields(self, request, obj=None):
-        if obj and obj.round_type in (Round.CITY_CAPTURE, Round.BATTLE, Round.CAPITAL_ATTACK):
+        if obj and obj.round_type in (Round.CITY_CAPTURE, Round.BATTLE, Round.CAPITAL_ATTACK, Round.BONUS):
             return tuple(field.name for field in self.model._meta.fields)
         return super().get_readonly_fields(request, obj)
 
@@ -89,6 +98,46 @@ class GameStageTurnAdmin(admin.ModelAdmin):
     list_display = ('stage', 'position', 'attacker', 'status', 'completed_at')
     list_filter = ('stage__game', 'stage__number', 'status')
     readonly_fields = tuple(field.name for field in GameStageTurn._meta.fields)
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(GameFinalization)
+class GameFinalizationAdmin(admin.ModelAdmin):
+    list_display = ('game', 'status', 'winner', 'reason', 'created_at', 'completed_at')
+    list_filter = ('status', 'reason')
+    readonly_fields = tuple(field.name for field in GameFinalization._meta.fields)
+    actions = None
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(GameFinalLeader)
+class GameFinalLeaderAdmin(admin.ModelAdmin):
+    list_display = ('finalization', 'player', 'score_at_start')
+    readonly_fields = tuple(field.name for field in GameFinalLeader._meta.fields)
+    actions = None
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(GameFinalStanding)
+class GameFinalStandingAdmin(admin.ModelAdmin):
+    list_display = ('finalization', 'player', 'score', 'place')
+    readonly_fields = tuple(field.name for field in GameFinalStanding._meta.fields)
+    actions = None
 
     def has_add_permission(self, request):
         return False
@@ -194,6 +243,15 @@ class TerritoryAdmin(admin.ModelAdmin):
     def has_add_permission(self, request):
         return False
 
+    def get_readonly_fields(self, request, obj=None):
+        fields = ['game', 'name', 'slug', 'owner', 'neighbors']
+        if obj and (
+            obj.game.status == Game.COMPLETED
+            or GameFinalization.objects.filter(game=obj.game).exists()
+        ):
+            fields.append('score')
+        return tuple(fields)
+
     def has_delete_permission(self, request, obj=None):
         return False
 
@@ -209,6 +267,15 @@ class CapitalAdmin(admin.ModelAdmin):
 
     def has_add_permission(self, request):
         return False
+
+    def get_readonly_fields(self, request, obj=None):
+        fields = ['game', 'player', 'territory']
+        if obj and (
+            obj.game.status == Game.COMPLETED
+            or GameFinalization.objects.filter(game=obj.game).exists()
+        ):
+            fields.append('health')
+        return tuple(fields)
 
     def has_delete_permission(self, request, obj=None):
         return False

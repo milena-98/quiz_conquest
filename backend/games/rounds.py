@@ -23,6 +23,7 @@ from .models import (
     Territory,
     TerritoryCaptureRight,
 )
+from .finalization import GameFinalizationError, complete_bonus_round
 from .territory_capture import (
     VICTORY_BONUS,
     create_capture_rights_for_completed_round,
@@ -242,6 +243,17 @@ def start_round(round_or_id):
                     raise _operation_error('invalid_state', 'A battle must begin with a choice question for its two participants.')
                 if question.options.count() != 4 or question.options.filter(is_correct_snapshot=True).count() != 1:
                     raise _operation_error('invalid_state', 'The initial choice question must have four options and one correct answer.')
+            elif round_obj.round_type == Round.BONUS:
+                finalization = round_obj.finalization
+                expected_ids = set(finalization.leaders.values_list('player_id', flat=True))
+                participant_ids = set(question.participants.values_list('pk', flat=True))
+                if (
+                    finalization.status != finalization.BONUS_PENDING
+                    or question.question_type != Round.NUMERIC
+                    or participant_ids != expected_ids
+                    or len(expected_ids) not in (2, 3)
+                ):
+                    raise _operation_error('invalid_state', 'A bonus must start with its fixed tied leaders and a numeric question.')
             else:
                 raise _operation_error('invalid_state', 'This round type cannot be started through the round service.')
             if round_obj.round_type == Round.CITY_CAPTURE and round_obj.free_territories_at_start is None:
@@ -658,6 +670,39 @@ def _advance_battle(round_obj, question, now):
     return round_obj
 
 
+def _advance_bonus(round_obj, question, now):
+    first_id, _second_id, tie_ids, _tie_start, _tie_end, _incomplete = _resolve_question(question, round_obj)
+    if first_id is not None:
+        try:
+            return complete_bonus_round(round_obj, now, winner_id=first_id)
+        except GameFinalizationError as exc:
+            raise _operation_error(exc.reason, str(exc)) from exc
+
+    if question.sequence >= RoundQuestion.MAX_QUESTIONS:
+        reason = Round.REASON_NO_WINNER_QUESTION_LIMIT
+    else:
+        source = _choose_question(round_obj.game_id)
+        if source is None:
+            reason = Round.REASON_NO_WINNER_BANK_EXHAUSTED
+        else:
+            if tie_ids is None:
+                tie_ids = list(question.participants.values_list('pk', flat=True))
+            next_question = _create_round_question(
+                round_obj,
+                source,
+                sequence=question.sequence + 1,
+                player_ids=tie_ids,
+                place_start=1,
+                place_end=1,
+            )
+            _activate_question(next_question, timezone.now())
+            return round_obj
+    try:
+        return complete_bonus_round(round_obj, now, reason=reason)
+    except GameFinalizationError as exc:
+        raise _operation_error(exc.reason, str(exc)) from exc
+
+
 def advance_round(round_or_id):
     """Explicitly process a ready question and either activate a tie-break or finish."""
     round_id = _pk(round_or_id)
@@ -688,6 +733,8 @@ def advance_round(round_or_id):
 
             if round_obj.round_type in (Round.BATTLE, Round.CAPITAL_ATTACK):
                 return _advance_battle(round_obj, question, now)
+            if round_obj.round_type == Round.BONUS:
+                return _advance_bonus(round_obj, question, now)
 
             first_id, second_id, tie_ids, tie_start, tie_end, incomplete = _resolve_question(question, round_obj)
             round_obj.resolved_first_id = first_id

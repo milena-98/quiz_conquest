@@ -157,6 +157,11 @@ class GameStageTests(TestCase):
         self.assertEqual(progress_after_refusal.next_attacker.pk, attacker.pk)
 
         enemy_capital = self.capitals[self.players[1].pk].territory
+        adjacent_non_capital = enemy_capital.neighbors.exclude(
+            pk__in=Capital.objects.filter(territory__game=self.game).values_list('territory_id', flat=True)
+        ).first()
+        self.assertIsNotNone(adjacent_non_capital)
+        Territory.objects.filter(pk=adjacent_non_capital.pk).update(owner_id=attacker.pk)
         battle = create_battle(self.game, attacker, enemy_capital)
         repeated = create_battle(self.game, attacker, enemy_capital)
         self.assertEqual(repeated.pk, battle.pk)
