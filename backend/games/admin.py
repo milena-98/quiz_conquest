@@ -9,6 +9,7 @@ from .models import (
     RoundQuestion,
     RoundQuestionParticipant,
     Territory,
+    TerritoryCaptureRight,
 )
 
 
@@ -102,6 +103,20 @@ class RoundQuestionAdmin(admin.ModelAdmin):
     search_fields = ('question_text_snapshot',)
     readonly_fields = tuple(field.name for field in RoundQuestion._meta.fields)
     inlines = (RoundQuestionParticipantInline,)
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(TerritoryCaptureRight)
+class TerritoryCaptureRightAdmin(admin.ModelAdmin):
+    list_display = ('round', 'sequence', 'place', 'player', 'status', 'territory', 'points_awarded')
+    list_filter = ('game', 'status', 'place')
+    search_fields = ('player__user__username', 'territory__name')
+    readonly_fields = tuple(field.name for field in TerritoryCaptureRight._meta.fields)
 
     def has_add_permission(self, request):
         return False

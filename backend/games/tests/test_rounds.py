@@ -18,6 +18,7 @@ from games.rounds import (
     start_round,
     submit_answer,
 )
+from games.territory_capture import available_territories, choose_territory
 from questions.models import Category, NumericQuestion
 
 
@@ -385,6 +386,9 @@ class CityCaptureRoundTests(TestCase):
         first, question = self.create_started_round()
         self.answer_all(question, [0, 1, 2])
         self.advance(first, self.base_time + timedelta(seconds=2))
+        while (right := first.capture_rights.filter(status='pending').order_by('sequence').first()):
+            target = available_territories(self.game, right.player).first()
+            choose_territory(self.game, right.player, target)
         legacy = Round.objects.create(
             game=self.game,
             number=8,

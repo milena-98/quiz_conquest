@@ -267,6 +267,11 @@ class Round(models.Model):
     started_at = models.DateTimeField(null=True, blank=True)
     finished_at = models.DateTimeField(null=True, blank=True)
     completed_at = models.DateTimeField(null=True, blank=True)
+    free_territories_at_start = models.PositiveSmallIntegerField(null=True, blank=True)
+    ranking_places_required = models.PositiveSmallIntegerField(null=True, blank=True)
+    victory_points_awarded = models.PositiveSmallIntegerField(default=0)
+    winner_score_before = models.IntegerField(null=True, blank=True)
+    winner_score_after = models.IntegerField(null=True, blank=True)
     resolved_first = models.ForeignKey(
         GamePlayer,
         null=True,
@@ -328,18 +333,38 @@ class Round(models.Model):
                     self.REASON_NO_WINNER_BANK_EXHAUSTED,
                 ):
                     raise ValidationError({'completion_reason': 'A completed round without a winner needs a reason.'})
-                if self.winner_id and not self.runner_up_id and self.completion_reason not in (
+                if self.winner_id and not self.runner_up_id and self.ranking_places_required != 1 and self.completion_reason not in (
                     self.REASON_INSUFFICIENT_ANSWERS,
                     self.REASON_QUESTION_LIMIT,
                     self.REASON_BANK_EXHAUSTED,
                 ):
                     raise ValidationError({'completion_reason': 'An incomplete ranking needs an incomplete-ranking reason.'})
+                if self.ranking_places_required == 1 and self.runner_up_id:
+                    raise ValidationError({'runner_up': 'Second place is not ranked when only one place is required.'})
                 if self.winner_id and self.runner_up_id and self.completion_reason:
                     raise ValidationError({'completion_reason': 'A complete ranking cannot have an incomplete reason.'})
                 if self.winner_id != self.resolved_first_id or self.runner_up_id != self.resolved_second_id:
                     raise ValidationError('The completed ranking must match the resolved places.')
+                if self.winner_id and self.free_territories_at_start is not None:
+                    if self.victory_points_awarded <= 0 or self.winner_score_before is None or self.winner_score_after is None:
+                        raise ValidationError({'victory_points_awarded': 'A winner needs an audited positive victory award.'})
+                    if self.winner_score_after - self.winner_score_before != self.victory_points_awarded:
+                        raise ValidationError({'winner_score_after': 'Winner score snapshots must match the award.'})
+                elif self.victory_points_awarded or self.winner_score_before is not None or self.winner_score_after is not None:
+                    raise ValidationError({'victory_points_awarded': 'A round without a winner cannot receive a victory award.'})
             elif self.winner_id or self.runner_up_id or self.completed_at or self.completion_reason:
                 raise ValidationError('Ranking and completion fields are only set when a round is completed.')
+            if self.ranking_places_required is not None:
+                expected_places = 2 if (self.free_territories_at_start or 0) >= 3 else 1
+                grandfathered_active_ranking = (
+                    self.ranking_places_required == 2
+                    and self.status in (self.ACTIVE, self.COMPLETED)
+                    and self.questions.filter(target_place_end=2).exists()
+                )
+                if self.ranking_places_required != expected_places and not grandfathered_active_ranking:
+                    raise ValidationError({'ranking_places_required': 'Required places must match the start-of-round territory count.'})
+            if self.free_territories_at_start is not None and self.free_territories_at_start < 1:
+                raise ValidationError({'free_territories_at_start': 'A city-capture round needs at least one free territory.'})
             for field in ('resolved_first', 'resolved_second', 'winner', 'runner_up'):
                 player_id = getattr(self, f'{field}_id')
                 if player_id and self.game_id and GamePlayer.objects.filter(pk=player_id).exclude(game_id=self.game_id).exists():
@@ -386,11 +411,22 @@ class Round(models.Model):
                     for field in ('game_id', 'number', 'round_type', 'question_type', 'numeric_question_id', 'choice_question_id')
                 ):
                     raise ValidationError('A city-capture round cannot change its game, number, or initial question.')
+                if (previous.round_type == self.CITY_CAPTURE or self.round_type == self.CITY_CAPTURE) and any(
+                    getattr(previous, field) is not None and getattr(previous, field) != getattr(self, field)
+                    for field in ('free_territories_at_start', 'ranking_places_required')
+                ):
+                    raise ValidationError('The territory and ranking snapshots cannot change after round creation.')
+                if (previous.round_type == self.CITY_CAPTURE or self.round_type == self.CITY_CAPTURE) and previous.status != self.PENDING and any(
+                    getattr(previous, field) is None and getattr(self, field) is not None
+                    for field in ('free_territories_at_start', 'ranking_places_required')
+                ):
+                    raise ValidationError('An active city-capture round must already have its start snapshots.')
                 if previous.status == self.COMPLETED and any(
                     getattr(previous, field) != getattr(self, field)
                     for field in (
                         'resolved_first_id', 'resolved_second_id', 'winner_id', 'runner_up_id',
-                        'completed_at', 'finished_at', 'completion_reason',
+                        'completed_at', 'finished_at', 'completion_reason', 'victory_points_awarded',
+                        'winner_score_before', 'winner_score_after',
                     )
                 ):
                     raise ValidationError('A completed round result is immutable.')
@@ -584,10 +620,14 @@ class RoundQuestion(models.Model):
                 immutable = (
                     'round_id', 'game_id', 'sequence', 'numeric_question_id',
                     'question_text_snapshot', 'correct_answer_snapshot',
-                    'target_place_start', 'target_place_end',
                 )
                 if any(getattr(previous, field) != getattr(self, field) for field in immutable):
                     raise ValidationError('A question snapshot cannot be changed.')
+                if previous.status != self.PENDING and any(
+                    getattr(previous, field) != getattr(self, field)
+                    for field in ('target_place_start', 'target_place_end')
+                ):
+                    raise ValidationError('Target places are fixed when a question is activated.')
                 if previous.status != self.PENDING and (
                     previous.activated_at != self.activated_at or previous.deadline_at != self.deadline_at
                 ):
@@ -785,6 +825,128 @@ class Capital(models.Model):
 
     def __str__(self):
         return f'{self.player} capital at {self.territory}'
+
+
+class TerritoryCaptureRight(models.Model):
+    PENDING = 'pending'
+    USED = 'used'
+    STATUS_CHOICES = [(PENDING, 'Pending'), (USED, 'Used')]
+
+    round = models.ForeignKey(Round, on_delete=models.PROTECT, related_name='capture_rights')
+    game = models.ForeignKey(Game, on_delete=models.CASCADE, related_name='territory_capture_rights')
+    player = models.ForeignKey(GamePlayer, on_delete=models.PROTECT, related_name='territory_capture_rights')
+    sequence = models.PositiveSmallIntegerField()
+    place = models.PositiveSmallIntegerField()
+    status = models.CharField(max_length=12, choices=STATUS_CHOICES, default=PENDING)
+    territory = models.ForeignKey(
+        Territory,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name='capture_rights',
+    )
+    used_at = models.DateTimeField(null=True, blank=True)
+    territory_score_before = models.IntegerField(null=True, blank=True)
+    territory_score_after = models.IntegerField(null=True, blank=True)
+    player_score_before = models.IntegerField(null=True, blank=True)
+    player_score_after = models.IntegerField(null=True, blank=True)
+    points_awarded = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        ordering = ('round_id', 'sequence')
+        constraints = [
+            models.UniqueConstraint(fields=('round', 'sequence'), name='unique_capture_right_sequence'),
+            models.UniqueConstraint(
+                fields=('territory',),
+                condition=Q(territory__isnull=False),
+                name='territory_captured_by_one_right',
+            ),
+            models.CheckConstraint(
+                condition=Q(sequence__gte=1, sequence__lte=3),
+                name='capture_right_sequence_1_to_3',
+            ),
+            models.CheckConstraint(
+                condition=Q(place__in=(1, 2)),
+                name='capture_right_place_is_first_or_second',
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(
+                        status='pending',
+                        territory__isnull=True,
+                        used_at__isnull=True,
+                        territory_score_before__isnull=True,
+                        territory_score_after__isnull=True,
+                        player_score_before__isnull=True,
+                        player_score_after__isnull=True,
+                        points_awarded=0,
+                    )
+                    | Q(status='used', territory__isnull=False, used_at__isnull=False, points_awarded__gt=0)
+                ),
+                name='capture_right_status_matches_territory',
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        if self.round_id and self.game_id and self.round.game_id != self.game_id:
+            raise ValidationError({'game': 'Capture right and round must belong to the same game.'})
+        if self.player_id and self.game_id and self.player.game_id != self.game_id:
+            raise ValidationError({'player': 'Capture right player must belong to the same game.'})
+        if self.round_id and self.round.round_type != Round.CITY_CAPTURE:
+            raise ValidationError({'round': 'Capture rights require a city-capture round.'})
+        if self.round_id and self.round.status == Round.COMPLETED:
+            expected_player_id = self.round.winner_id if self.place == 1 else self.round.runner_up_id
+            if expected_player_id != self.player_id:
+                raise ValidationError({'player': 'Capture right must belong to the player in its ranked place.'})
+        if self.status == self.PENDING:
+            if self.territory_id or self.used_at or self.points_awarded or any(
+                value is not None
+                for value in (
+                    self.territory_score_before,
+                    self.territory_score_after,
+                    self.player_score_before,
+                    self.player_score_after,
+                )
+            ):
+                raise ValidationError('A pending capture right cannot have a territory or award.')
+        elif self.status == self.USED:
+            if not self.territory_id or not self.used_at:
+                raise ValidationError({'territory': 'A used capture right needs a territory and timestamp.'})
+            if self.territory.game_id != self.game_id or self.territory.owner_id != self.player_id:
+                raise ValidationError({'territory': 'The captured territory must now be owned by this player in this game.'})
+            if self.territory.score != self.territory_score_after:
+                raise ValidationError({'territory_score_after': 'The captured territory must retain its recorded score.'})
+            if self.territory_score_before is None or self.territory_score_after != self.territory_score_before + 1:
+                raise ValidationError({'territory_score_after': 'Territory score must increase by exactly one.'})
+            if self.points_awarded != self.territory_score_after:
+                raise ValidationError({'points_awarded': 'Capture award must equal the territory score after capture.'})
+            if self.player_score_before is None or self.player_score_after != self.player_score_before + self.points_awarded:
+                raise ValidationError({'player_score_after': 'Player score snapshots must match the capture award.'})
+        else:
+            raise ValidationError({'status': 'Invalid capture right status.'})
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            previous = TerritoryCaptureRight.objects.filter(pk=self.pk).first()
+            if previous:
+                if previous.status != self.status and (previous.status, self.status) != (self.PENDING, self.USED):
+                    raise ValidationError({'status': 'A capture right may only move pending → used.'})
+                identity_fields = ('round_id', 'game_id', 'player_id', 'sequence', 'place')
+                if any(getattr(previous, field) != getattr(self, field) for field in identity_fields):
+                    raise ValidationError('A capture right cannot change its owner, round, or order.')
+                if previous.status == self.USED:
+                    raise ValidationError('A used capture right is immutable.')
+        elif self.status != self.PENDING:
+            raise ValidationError({'status': 'Capture rights must be created as pending.'})
+        self.full_clean(validate_constraints=False)
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValidationError('Capture rights are historical records and cannot be deleted.')
+
+    def __str__(self):
+        return f'Capture right {self.sequence} for Round {self.round_id}'
 
 
 @receiver(m2m_changed, sender=Territory.neighbors.through)

@@ -10,7 +10,20 @@ from django.utils import timezone
 
 from questions.models import NumericQuestion
 
-from .models import Game, GamePlayer, Round, RoundAnswer, RoundQuestion, RoundQuestionParticipant
+from .models import (
+    Game,
+    GamePlayer,
+    Round,
+    RoundAnswer,
+    RoundQuestion,
+    RoundQuestionParticipant,
+    Territory,
+    TerritoryCaptureRight,
+)
+from .territory_capture import (
+    VICTORY_BONUS,
+    create_capture_rights_for_completed_round,
+)
 
 
 class RoundOperationError(Exception):
@@ -44,6 +57,7 @@ def _active_game_or_error(game):
 
 def _lock_round(round_id):
     """Lock game first so all round mutations use a consistent lock order."""
+    Round.objects.filter(pk=round_id).update(number=F('number'))
     game_id = Round.objects.filter(pk=round_id).values_list('game_id', flat=True).first()
     if game_id is None:
         raise _operation_error('round_not_found', 'The round does not exist.')
@@ -96,6 +110,7 @@ def create_round(game_or_id):
     game_id = _pk(game_or_id)
     try:
         with transaction.atomic():
+            Game.objects.filter(pk=game_id).update(status=F('status'))
             game = Game.objects.select_for_update().filter(pk=game_id).first()
             _active_game_or_error(game)
             players = list(game.players.select_for_update().select_related('user').order_by('player_order'))
@@ -103,6 +118,11 @@ def create_round(game_or_id):
                 raise _operation_error('invalid_players', 'An active game needs exactly three distinct player records.')
             if Round.objects.filter(game=game, status__in=(Round.PENDING, Round.ACTIVE)).exists():
                 raise _operation_error('unfinished_round_exists', 'The game already has an unfinished round.')
+            if TerritoryCaptureRight.objects.filter(game=game, status=TerritoryCaptureRight.PENDING).exists():
+                raise _operation_error('capture_rights_pending', 'All territory choices from the previous round must be used first.')
+            free_territory_count = Territory.objects.filter(game=game, owner__isnull=True).count()
+            if free_territory_count == 0:
+                raise _operation_error('territories_exhausted', 'All territories in this game have been captured.')
             question = _choose_question(game.pk)
             if question is None:
                 raise _operation_error('no_question_available', 'No unused valid numeric question is available.')
@@ -114,6 +134,8 @@ def create_round(game_or_id):
                 round_type=Round.CITY_CAPTURE,
                 question_type=Round.NUMERIC,
                 numeric_question=question,
+                free_territories_at_start=free_territory_count,
+                ranking_places_required=2 if free_territory_count >= 3 else 1,
             )
             _create_round_question(
                 round_obj,
@@ -121,7 +143,7 @@ def create_round(game_or_id):
                 sequence=1,
                 player_ids=[player.pk for player in players],
                 place_start=1,
-                place_end=2,
+                place_end=round_obj.ranking_places_required,
             )
             return round_obj
     except RoundOperationError:
@@ -145,6 +167,15 @@ def start_round(round_or_id):
                 raise _operation_error('invalid_state', 'The pending round has no initial pending question.')
             if question.participants.count() != 3:
                 raise _operation_error('invalid_state', 'The initial question must include all three game players.')
+            if round_obj.round_type == Round.CITY_CAPTURE and round_obj.free_territories_at_start is None:
+                free_count = Territory.objects.filter(game_id=round_obj.game_id, owner__isnull=True).count()
+                if free_count == 0:
+                    raise _operation_error('territories_exhausted', 'All territories in this game have been captured.')
+                round_obj.free_territories_at_start = free_count
+                round_obj.ranking_places_required = 2 if free_count >= 3 else 1
+                round_obj.save(update_fields=('free_territories_at_start', 'ranking_places_required'))
+                question.target_place_end = round_obj.ranking_places_required
+                question.save(update_fields=('target_place_end',))
             now = timezone.now()
             question.status = RoundQuestion.ACTIVE
             question.activated_at = now
@@ -327,10 +358,23 @@ def _complete_round(round_obj, now, first_id, second_id, reason=''):
     round_obj.completed_at = now
     round_obj.finished_at = now
     round_obj.completion_reason = reason
+    round_obj.victory_points_awarded = 0
+    round_obj.winner_score_before = None
+    round_obj.winner_score_after = None
+    if round_obj.round_type == Round.CITY_CAPTURE and first_id is not None:
+        winner = GamePlayer.objects.select_for_update().get(pk=first_id)
+        round_obj.winner_score_before = winner.score
+        round_obj.victory_points_awarded = VICTORY_BONUS
+        round_obj.winner_score_after = winner.score + VICTORY_BONUS
+        winner.score = round_obj.winner_score_after
+        winner.save(update_fields=('score',))
     round_obj.save(update_fields=(
         'resolved_first', 'resolved_second', 'winner', 'runner_up', 'status',
-        'completed_at', 'finished_at', 'completion_reason',
+        'completed_at', 'finished_at', 'completion_reason', 'victory_points_awarded',
+        'winner_score_before', 'winner_score_after',
     ))
+    if round_obj.round_type == Round.CITY_CAPTURE:
+        create_capture_rights_for_completed_round(round_obj)
 
 
 def advance_round(round_or_id):
@@ -366,7 +410,9 @@ def advance_round(round_or_id):
             round_obj.resolved_second_id = second_id
             round_obj.save(update_fields=('resolved_first', 'resolved_second'))
 
-            if tie_ids is None and incomplete is None and first_id is not None and second_id is not None:
+            required_places = round_obj.ranking_places_required or 2
+            ranking_complete = first_id is not None and (required_places == 1 or second_id is not None)
+            if tie_ids is None and incomplete is None and ranking_complete:
                 _complete_round(round_obj, now, first_id, second_id)
                 return round_obj
             if tie_ids is None and incomplete:
