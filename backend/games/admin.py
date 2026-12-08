@@ -1,6 +1,15 @@
 from django.contrib import admin
 
-from .models import Capital, Game, GamePlayer, Round, RoundAnswer, Territory
+from .models import (
+    Capital,
+    Game,
+    GamePlayer,
+    Round,
+    RoundAnswer,
+    RoundQuestion,
+    RoundQuestionParticipant,
+    Territory,
+)
 
 
 @admin.register(Game)
@@ -44,9 +53,18 @@ class GamePlayerAdmin(admin.ModelAdmin):
 
 @admin.register(Round)
 class RoundAdmin(admin.ModelAdmin):
-    list_display = ('game', 'number', 'status', 'question_type', 'choice_question', 'numeric_question')
-    list_filter = ('status', 'question_type', 'game')
+    list_display = ('game', 'number', 'status', 'round_type', 'question_type', 'winner', 'runner_up', 'completion_reason')
+    list_filter = ('status', 'round_type', 'question_type', 'game')
     search_fields = ('game__created_by__username',)
+    actions = None
+
+    def get_readonly_fields(self, request, obj=None):
+        if obj and obj.round_type == Round.CITY_CAPTURE:
+            return tuple(field.name for field in self.model._meta.fields)
+        return super().get_readonly_fields(request, obj)
+
+    def has_delete_permission(self, request, obj=None):
+        return False
 
 
 @admin.register(RoundAnswer)
@@ -54,6 +72,42 @@ class RoundAnswerAdmin(admin.ModelAdmin):
     list_display = ('round', 'player', 'selected_option', 'numeric_value', 'is_correct', 'points_awarded')
     list_filter = ('round__game', 'is_correct')
     search_fields = ('player__user__username',)
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def get_readonly_fields(self, request, obj=None):
+        if obj and obj.round_question_id:
+            return tuple(field.name for field in self.model._meta.fields)
+        return super().get_readonly_fields(request, obj)
+
+
+class RoundQuestionParticipantInline(admin.TabularInline):
+    model = RoundQuestionParticipant
+    extra = 0
+    can_delete = False
+    readonly_fields = ('player',)
+
+    def has_add_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(RoundQuestion)
+class RoundQuestionAdmin(admin.ModelAdmin):
+    list_display = ('round', 'sequence', 'status', 'target_place_start', 'target_place_end', 'activated_at', 'deadline_at')
+    list_filter = ('status', 'game')
+    search_fields = ('question_text_snapshot',)
+    readonly_fields = tuple(field.name for field in RoundQuestion._meta.fields)
+    inlines = (RoundQuestionParticipantInline,)
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
 
 
 @admin.register(Territory)

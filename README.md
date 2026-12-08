@@ -45,6 +45,46 @@ M03 чакалнята продължава да създава игри със 
 
 Проектът използва SQLite от `backend/config/settings.py` (`backend/db.sqlite3`). SQLite не прилага `select_for_update`; вместо това инициализацията първо прави условна атомарна промяна `waiting` → `active`, която сериализира записващите транзакции. Конкурентният опит се отказва като `game_not_waiting` или `concurrent_access`; транзакцията на неуспешния опит не оставя частични данни. Настройката е за един SQLite файл; не се заявява поддръжка на няколко бази.
 
+## Числови рундове (M06)
+
+Операциите са в `games.rounds` и променят данните в транзакция:
+
+- `create_round(game_or_id)` създава следващия `pending` рунд и първия му въпрос, без да стартира срока.
+- `start_round(round_or_id)` активира рунда и първия му въпрос за 10 секунди.
+- `submit_answer(round_question_or_id, player_or_id, value)` приема едно цяло число от участник в текущия въпрос.
+- `advance_round(round_or_id)` изрично обработва готовия въпрос. Той е готов, когато са отговорили всички негови участници или срокът е изтекъл. Ако е необходимо, операцията активира tie-break въпрос и връща активния рунд; иначе връща завършения рунд.
+
+Например от Django shell, след M05 инициализация на игра:
+
+```python
+from games.rounds import create_round, start_round, submit_answer, advance_round
+
+round = create_round(42)
+question = start_round(round.pk)
+for player_id, value in ((101, "184"), (102, "181"), (103, "190")):
+    submit_answer(question.pk, player_id, value)
+round = advance_round(round.pk)
+```
+
+За вход към следващия tie-break се използват `round.current_question` и същото `submit_answer`; `advance_round` се извиква отново след всички отговори или крайния срок. При отказ операциите вдигат `RoundOperationError`; `.reason` различава липсващ запис (`game_not_found`, `round_not_found`, `question_not_found`, `player_not_found`), невалиден вход (`invalid_input`) и невалидно състояние (`game_not_active`, `invalid_state`, `round_not_ready`, `deadline_closed`, `unfinished_round_exists`, `not_participant`, `already_answered`, `no_question_available`, `concurrent_access`). Например:
+
+```python
+from games.rounds import RoundOperationError, advance_round
+
+try:
+    round = advance_round(round_id)
+except RoundOperationError as error:
+    print(error.reason)  # напр. 'round_not_ready'
+```
+
+`Game.get_current_round()` връща най-големия номер. `Round.current_question` връща текущия `active` въпрос или последния, ако рундът е приключил. `RoundQuestion.remaining_time` връща оставащото време като `timedelta`. След повторно зареждане резултатът е в `Round.winner`, `Round.runner_up`, `Round.resolved_first`, `Round.resolved_second`, `Round.status`, `Round.completed_at` и `Round.completion_reason`. При непълно класиране липсващите места остават `None`; причините включват `insufficient_answers`, `question_limit`, `bank_exhausted`, `no_winner_question_limit` и `no_winner_bank_exhausted`.
+
+Всяко `RoundQuestion` пази копие на текста и верния отговор, времевия прозорец, целевите места и участниците си. `RoundAnswer` пази подаденото число, абсолютната грешка и доверения timestamp с микросекундна точност. Приемат се цели числа в signed 32-bit диапазона. Точният tie-break сравнява първо абсолютното отклонение, после момента на приемане; при пълно равенство се създава нов въпрос само за изравнената група. Най-много три въпроса се задават в един рунд. Въпрос се счита за използван, когато е свързан с `RoundQuestion`, и не се повтаря в същата игра.
+
+Изборът на отделен `RoundQuestion` ред запазва историята и снимката на всеки въпрос. Отхвърлената алтернатива беше да се подменя `Round.numeric_question` при tie-break: така биха се загубили въпросът, по който са подадени предишните отговори, и неговият верен отговор.
+
+За конкурентни отговори SQLite не осигурява row lock чрез `select_for_update`. Всяка валидна заявка започва с условен no-op `UPDATE` на активния въпрос, преди да прочете състоянието му; това сериализира SQLite записвачите, без да променя данните. Уникалното ограничение в базата върху `(round_question, player)` е окончателната гаранция, че ще има най-много един приет отговор за участник и въпрос. Вторият конкурентен опит се връща като `already_answered` след вече записан отговор или `concurrent_access`, ако SQLite отказва операцията заради заключена база; в последния случай извикващият може да повтори опита. Това е тествано с два едновременни потока върху SQLite тестовата база.
+
 ## Backend
 
 The backend is built with Django.

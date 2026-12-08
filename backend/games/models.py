@@ -1,9 +1,12 @@
 from django.conf import settings
 from django.core.exceptions import ValidationError
+from datetime import timedelta
+
 from django.db import models, transaction
 from django.db.models import Q
 from django.db.models.signals import m2m_changed
 from django.dispatch import receiver
+from django.utils import timezone
 
 from .territory_rules import (
     neighbor_updates_allowed,
@@ -76,6 +79,9 @@ class Game(models.Model):
 
     def __str__(self):
         return f'Game #{self.pk} by {self.created_by}'
+
+    def get_current_round(self):
+        return self.rounds.order_by('-number').first()
 
 
 class GamePlayer(models.Model):
@@ -198,15 +204,17 @@ class GamePlayer(models.Model):
 
 class Round(models.Model):
     PENDING = 'pending'
-    OPEN = 'open'
-    CLOSED = 'closed'
-    EVALUATED = 'evaluated'
+    ACTIVE = 'active'
+    COMPLETED = 'completed'
+    # Compatibility aliases for the original M03 model vocabulary.
+    OPEN = ACTIVE
+    CLOSED = COMPLETED
+    EVALUATED = COMPLETED
 
     ROUND_STATUS_CHOICES = [
         (PENDING, 'Pending'),
-        (OPEN, 'Open'),
-        (CLOSED, 'Closed'),
-        (EVALUATED, 'Evaluated'),
+        (ACTIVE, 'Active'),
+        (COMPLETED, 'Completed'),
     ]
 
     CHOICE = 'choice'
@@ -217,9 +225,30 @@ class Round(models.Model):
         (NUMERIC, 'Numeric'),
     ]
 
+    CITY_CAPTURE = 'city_capture'
+    LEGACY_QUIZ = 'quiz'
+    ROUND_TYPE_CHOICES = [
+        (CITY_CAPTURE, 'City Capture'),
+        (LEGACY_QUIZ, 'Legacy Quiz'),
+    ]
+
+    REASON_INSUFFICIENT_ANSWERS = 'insufficient_answers'
+    REASON_QUESTION_LIMIT = 'question_limit'
+    REASON_NO_WINNER_QUESTION_LIMIT = 'no_winner_question_limit'
+    REASON_BANK_EXHAUSTED = 'bank_exhausted'
+    REASON_NO_WINNER_BANK_EXHAUSTED = 'no_winner_bank_exhausted'
+    COMPLETION_REASON_CHOICES = [
+        (REASON_INSUFFICIENT_ANSWERS, 'Insufficient answers'),
+        (REASON_QUESTION_LIMIT, 'Question limit reached'),
+        (REASON_NO_WINNER_QUESTION_LIMIT, 'Question limit reached without a winner'),
+        (REASON_BANK_EXHAUSTED, 'Question bank exhausted'),
+        (REASON_NO_WINNER_BANK_EXHAUSTED, 'Question bank exhausted without a winner'),
+    ]
+
     game = models.ForeignKey(Game, on_delete=models.CASCADE, related_name='rounds')
     number = models.PositiveIntegerField()
-    status = models.CharField(max_length=20, choices=ROUND_STATUS_CHOICES)
+    status = models.CharField(max_length=20, choices=ROUND_STATUS_CHOICES, default=PENDING)
+    round_type = models.CharField(max_length=24, choices=ROUND_TYPE_CHOICES, default=LEGACY_QUIZ)
     question_type = models.CharField(max_length=20, choices=QUESTION_TYPE_CHOICES)
     choice_question = models.ForeignKey(
         'questions.ChoiceQuestion',
@@ -237,10 +266,45 @@ class Round(models.Model):
     )
     started_at = models.DateTimeField(null=True, blank=True)
     finished_at = models.DateTimeField(null=True, blank=True)
+    completed_at = models.DateTimeField(null=True, blank=True)
+    resolved_first = models.ForeignKey(
+        GamePlayer,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name='rounds_resolved_first',
+    )
+    resolved_second = models.ForeignKey(
+        GamePlayer,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name='rounds_resolved_second',
+    )
+    winner = models.ForeignKey(
+        GamePlayer,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name='rounds_won',
+    )
+    runner_up = models.ForeignKey(
+        GamePlayer,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name='rounds_as_runner_up',
+    )
+    completion_reason = models.CharField(max_length=40, choices=COMPLETION_REASON_CHOICES, blank=True)
 
     class Meta:
         constraints = [
             models.UniqueConstraint(fields=['game', 'number'], name='unique_round_number_per_game'),
+            models.UniqueConstraint(
+                fields=['game'],
+                condition=Q(status__in=('pending', 'active')),
+                name='one_unfinished_round_per_game',
+            ),
         ]
         ordering = ['game__id', 'number']
 
@@ -248,6 +312,45 @@ class Round(models.Model):
         super().clean()
         if self.number <= 0:
             raise ValidationError({'number': 'Round number must be greater than zero.'})
+
+        if self.round_type == self.CITY_CAPTURE:
+            if self.question_type != self.NUMERIC or not self.numeric_question_id or self.choice_question_id:
+                raise ValidationError({'question_type': 'City capture rounds require a numeric question.'})
+            if self.status == self.COMPLETED:
+                if self.completed_at is None:
+                    raise ValidationError({'completed_at': 'Completed rounds need a completion time.'})
+                if self.winner_id and self.resolved_first_id != self.winner_id:
+                    raise ValidationError({'winner': 'Winner must match the resolved first place.'})
+                if self.runner_up_id and self.resolved_second_id != self.runner_up_id:
+                    raise ValidationError({'runner_up': 'Runner-up must match the resolved second place.'})
+                if not self.winner_id and self.completion_reason not in (
+                    self.REASON_NO_WINNER_QUESTION_LIMIT,
+                    self.REASON_NO_WINNER_BANK_EXHAUSTED,
+                ):
+                    raise ValidationError({'completion_reason': 'A completed round without a winner needs a reason.'})
+                if self.winner_id and not self.runner_up_id and self.completion_reason not in (
+                    self.REASON_INSUFFICIENT_ANSWERS,
+                    self.REASON_QUESTION_LIMIT,
+                    self.REASON_BANK_EXHAUSTED,
+                ):
+                    raise ValidationError({'completion_reason': 'An incomplete ranking needs an incomplete-ranking reason.'})
+                if self.winner_id and self.runner_up_id and self.completion_reason:
+                    raise ValidationError({'completion_reason': 'A complete ranking cannot have an incomplete reason.'})
+                if self.winner_id != self.resolved_first_id or self.runner_up_id != self.resolved_second_id:
+                    raise ValidationError('The completed ranking must match the resolved places.')
+            elif self.winner_id or self.runner_up_id or self.completed_at or self.completion_reason:
+                raise ValidationError('Ranking and completion fields are only set when a round is completed.')
+            for field in ('resolved_first', 'resolved_second', 'winner', 'runner_up'):
+                player_id = getattr(self, f'{field}_id')
+                if player_id and self.game_id and GamePlayer.objects.filter(pk=player_id).exclude(game_id=self.game_id).exists():
+                    raise ValidationError({field: 'Ranked players must belong to the same game.'})
+            if self.resolved_first_id and self.resolved_first_id == self.resolved_second_id:
+                raise ValidationError({'resolved_second': 'A player cannot occupy both places.'})
+            if self.winner_id and self.winner_id != self.resolved_first_id:
+                raise ValidationError({'winner': 'Winner must be the resolved first place.'})
+            if self.runner_up_id and self.runner_up_id != self.resolved_second_id:
+                raise ValidationError({'runner_up': 'Runner-up must be the resolved second place.'})
+            return
 
         if self.question_type == self.CHOICE:
             if not self.choice_question_id:
@@ -265,9 +368,53 @@ class Round(models.Model):
     def __str__(self):
         return f'Round {self.number} for Game #{self.game_id}'
 
+    @property
+    def current_question(self):
+        return self.questions.filter(status=RoundQuestion.ACTIVE).first() or self.questions.order_by('-sequence').first()
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            previous = Round.objects.filter(pk=self.pk).first()
+            if previous:
+                if previous.status != self.status and (previous.status, self.status) not in (
+                    (self.PENDING, self.ACTIVE),
+                    (self.ACTIVE, self.COMPLETED),
+                ):
+                    raise ValidationError({'status': 'Rounds may only move pending → active → completed.'})
+                if (previous.round_type == self.CITY_CAPTURE or self.round_type == self.CITY_CAPTURE) and any(
+                    getattr(previous, field) != getattr(self, field)
+                    for field in ('game_id', 'number', 'round_type', 'question_type', 'numeric_question_id', 'choice_question_id')
+                ):
+                    raise ValidationError('A city-capture round cannot change its game, number, or initial question.')
+                if previous.status == self.COMPLETED and any(
+                    getattr(previous, field) != getattr(self, field)
+                    for field in (
+                        'resolved_first_id', 'resolved_second_id', 'winner_id', 'runner_up_id',
+                        'completed_at', 'finished_at', 'completion_reason',
+                    )
+                ):
+                    raise ValidationError('A completed round result is immutable.')
+        elif self.status != self.PENDING:
+            raise ValidationError({'status': 'A round must be created as pending.'})
+        if self.round_type == self.CITY_CAPTURE:
+            self.full_clean(validate_constraints=False)
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        if self.round_type == self.CITY_CAPTURE:
+            raise ValidationError('City capture rounds are historical records and cannot be deleted individually.')
+        return super().delete(*args, **kwargs)
+
 
 class RoundAnswer(models.Model):
     round = models.ForeignKey(Round, on_delete=models.CASCADE, related_name='answers')
+    round_question = models.ForeignKey(
+        'RoundQuestion',
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name='answers',
+    )
     player = models.ForeignKey(
         GamePlayer,
         on_delete=models.CASCADE,
@@ -281,18 +428,39 @@ class RoundAnswer(models.Model):
         related_name='selected_in_answers',
     )
     numeric_value = models.IntegerField(null=True, blank=True)
+    absolute_error = models.PositiveBigIntegerField(null=True, blank=True)
     is_correct = models.BooleanField(null=True, blank=True)
     points_awarded = models.IntegerField(default=0)
     submitted_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         constraints = [
-            models.UniqueConstraint(fields=['round', 'player'], name='unique_round_answer_per_player'),
+            models.UniqueConstraint(
+                fields=['round', 'player'],
+                condition=Q(round_question__isnull=True),
+                name='unique_legacy_round_answer_per_player',
+            ),
+            models.UniqueConstraint(
+                fields=['round_question', 'player'],
+                condition=Q(round_question__isnull=False),
+                name='unique_answer_per_round_question_player',
+            ),
         ]
         ordering = ['round__game__id', 'round__number', 'player__player_order']
 
     def clean(self):
         super().clean()
+        if self.round_question_id:
+            question = self.round_question
+            if self.round_id != question.round_id:
+                raise ValidationError({'round_question': 'The question must belong to the answer round.'})
+            if self.player_id and not question.participants.filter(pk=self.player_id).exists():
+                raise ValidationError({'player': 'The player must participate in this question.'})
+            if self.numeric_value is None or self.selected_option_id is not None:
+                raise ValidationError('City capture answers must contain only an integer value.')
+            if self.absolute_error != abs(self.numeric_value - question.correct_answer_snapshot):
+                raise ValidationError({'absolute_error': 'Error must match the snapshotted answer.'})
+            return
         if self.round_id and self.player_id and self.round.game_id != self.player.game_id:
             raise ValidationError('The player must belong to the same game as the round.')
 
@@ -311,6 +479,169 @@ class RoundAnswer(models.Model):
 
     def __str__(self):
         return f'{self.player} answer for Round {self.round.number}'
+
+    def save(self, *args, **kwargs):
+        if self.round_question_id and self.pk:
+            raise ValidationError('An accepted answer cannot be changed.')
+        if self.round_question_id:
+            self.full_clean(validate_constraints=False)
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        if self.round_question_id:
+            raise ValidationError('Accepted answers are historical records and cannot be deleted individually.')
+        return super().delete(*args, **kwargs)
+
+
+class RoundQuestion(models.Model):
+    PENDING = 'pending'
+    ACTIVE = 'active'
+    COMPLETED = 'completed'
+    STATUS_CHOICES = [
+        (PENDING, 'Pending'),
+        (ACTIVE, 'Active'),
+        (COMPLETED, 'Completed'),
+    ]
+    MAX_QUESTIONS = 3
+    ANSWER_WINDOW = timedelta(seconds=10)
+
+    round = models.ForeignKey(Round, on_delete=models.CASCADE, related_name='questions')
+    game = models.ForeignKey(Game, on_delete=models.CASCADE, related_name='round_questions')
+    sequence = models.PositiveSmallIntegerField()
+    numeric_question = models.ForeignKey(
+        'questions.NumericQuestion',
+        on_delete=models.PROTECT,
+        related_name='round_questions',
+    )
+    question_text_snapshot = models.TextField()
+    correct_answer_snapshot = models.IntegerField()
+    target_place_start = models.PositiveSmallIntegerField(default=1)
+    target_place_end = models.PositiveSmallIntegerField(default=2)
+    participants = models.ManyToManyField(GamePlayer, through='RoundQuestionParticipant', related_name='round_questions')
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default=PENDING)
+    activated_at = models.DateTimeField(null=True, blank=True)
+    deadline_at = models.DateTimeField(null=True, blank=True)
+    completed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ('round_id', 'sequence')
+        constraints = [
+            models.UniqueConstraint(fields=['round', 'sequence'], name='unique_round_question_sequence'),
+            models.CheckConstraint(
+                condition=Q(sequence__gte=1, sequence__lte=3),
+                name='round_question_sequence_1_to_3',
+            ),
+            models.UniqueConstraint(fields=['game', 'numeric_question'], name='unique_numeric_question_per_game'),
+            models.UniqueConstraint(
+                fields=['round'],
+                condition=Q(status='active'),
+                name='one_active_question_per_round',
+            ),
+            models.CheckConstraint(
+                condition=Q(target_place_start__gte=1, target_place_end__lte=2, target_place_start__lte=models.F('target_place_end')),
+                name='round_question_targets_first_or_second',
+            ),
+        ]
+
+    @property
+    def remaining_time(self):
+        if self.status != self.ACTIVE or self.deadline_at is None:
+            return timedelta(0)
+        return max(timedelta(0), self.deadline_at - timezone.now())
+
+    def clean(self):
+        super().clean()
+        if self.sequence < 1 or self.sequence > self.MAX_QUESTIONS:
+            raise ValidationError({'sequence': 'A round may contain one to three questions.'})
+        if self.round_id and self.game_id != self.round.game_id:
+            raise ValidationError({'game': 'Question and round must belong to the same game.'})
+        if self.round_id and self.round.round_type != Round.CITY_CAPTURE:
+            raise ValidationError({'round': 'Round questions require a city capture round.'})
+        if not self.question_text_snapshot.strip():
+            raise ValidationError({'question_text_snapshot': 'Question text cannot be empty.'})
+        if self.target_place_start not in (1, 2) or self.target_place_end not in (1, 2):
+            raise ValidationError({'target_place_start': 'Only first and second place can be targeted.'})
+        if self.target_place_start > self.target_place_end:
+            raise ValidationError({'target_place_end': 'Target place range must be ordered.'})
+        if self.status == self.ACTIVE and (self.activated_at is None or self.deadline_at is None):
+            raise ValidationError({'deadline_at': 'An active question requires activation and deadline times.'})
+        if self.activated_at and self.deadline_at and self.deadline_at <= self.activated_at:
+            raise ValidationError({'deadline_at': 'The deadline must be later than activation.'})
+        if self.status == self.COMPLETED and self.completed_at is None:
+            raise ValidationError({'completed_at': 'A completed question requires a completion time.'})
+        if self.status == self.ACTIVE and self.pk and not self.participants.exists():
+            raise ValidationError({'participants': 'An active question requires at least one participant.'})
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            previous = RoundQuestion.objects.filter(pk=self.pk).first()
+            if previous:
+                if previous.status != self.status and (previous.status, self.status) not in (
+                    (self.PENDING, self.ACTIVE),
+                    (self.ACTIVE, self.COMPLETED),
+                ):
+                    raise ValidationError({'status': 'Round questions may only move pending → active → completed.'})
+                immutable = (
+                    'round_id', 'game_id', 'sequence', 'numeric_question_id',
+                    'question_text_snapshot', 'correct_answer_snapshot',
+                    'target_place_start', 'target_place_end',
+                )
+                if any(getattr(previous, field) != getattr(self, field) for field in immutable):
+                    raise ValidationError('A question snapshot cannot be changed.')
+                if previous.status != self.PENDING and (
+                    previous.activated_at != self.activated_at or previous.deadline_at != self.deadline_at
+                ):
+                    raise ValidationError('An activated question cannot change its start time or deadline.')
+                if previous.status == self.COMPLETED and previous.completed_at != self.completed_at:
+                    raise ValidationError('A completed question cannot change its completion time.')
+                if previous.status == self.ACTIVE and self.status == self.ACTIVE and previous.completed_at != self.completed_at:
+                    raise ValidationError('An active question cannot have a completion time.')
+        elif self.status != self.PENDING:
+            raise ValidationError({'status': 'A round question must be created as pending.'})
+        self.full_clean(validate_constraints=False)
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValidationError('Asked questions are historical records and cannot be deleted individually.')
+
+    def __str__(self):
+        return f'Question {self.sequence} for Round {self.round_id}'
+
+
+class RoundQuestionParticipant(models.Model):
+    round_question = models.ForeignKey(RoundQuestion, on_delete=models.CASCADE, related_name='participant_links')
+    player = models.ForeignKey(GamePlayer, on_delete=models.PROTECT, related_name='question_participations')
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['round_question', 'player'], name='unique_round_question_participant'),
+        ]
+
+    def clean(self):
+        super().clean()
+        if self.round_question_id and self.player_id and self.round_question.game_id != self.player.game_id:
+            raise ValidationError({'player': 'Question participants must belong to the same game.'})
+
+    def save(self, *args, **kwargs):
+        self.full_clean()
+        if self.pk:
+            previous = RoundQuestionParticipant.objects.filter(pk=self.pk).values('round_question_id', 'player_id').first()
+            if previous and previous != {'round_question_id': self.round_question_id, 'player_id': self.player_id}:
+                raise ValidationError('Question participants cannot be replaced.')
+        if self.round_question_id and self.round_question.status != RoundQuestion.PENDING:
+            raise ValidationError('Participants are fixed once a question is activated.')
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        if self.round_question.status != RoundQuestion.PENDING:
+            raise ValidationError('Participants are fixed once a question is activated.')
+        return super().delete(*args, **kwargs)
+
+
+@receiver(m2m_changed, sender=RoundQuestion.participants.through)
+def protect_round_question_participants(sender, instance, action, **kwargs):
+    if action in ('pre_add', 'pre_remove', 'pre_clear') and instance.status != RoundQuestion.PENDING:
+        raise ValidationError('Participants are fixed once a question is activated.')
 
 
 class WaitingRoomEntry(models.Model):
