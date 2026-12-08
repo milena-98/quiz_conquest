@@ -8,6 +8,14 @@ class GameAdmin(admin.ModelAdmin):
     list_display = ('id', 'created_by', 'status', 'created_at', 'started_at', 'finished_at')
     list_filter = ('status', 'created_by')
     search_fields = ('created_by__username',)
+    readonly_fields = ('status',)
+    actions = None
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
 
 
 @admin.register(GamePlayer)
@@ -15,6 +23,23 @@ class GamePlayerAdmin(admin.ModelAdmin):
     list_display = ('game', 'user', 'player_order', 'score', 'is_active')
     list_filter = ('game', 'is_active')
     search_fields = ('user__username',)
+    actions = None
+
+    def get_readonly_fields(self, request, obj=None):
+        if obj and obj.game.has_initialized_state:
+            return ('game', 'user', 'player_order', 'color', 'is_active')
+        return ()
+
+    def has_delete_permission(self, request, obj=None):
+        return not (obj and obj.game.has_initialized_state)
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        if db_field.name == 'game':
+            kwargs['queryset'] = Game.objects.filter(
+                status=Game.WAITING,
+                territories__isnull=True,
+            ).exclude(players__capital__isnull=False).distinct()
+        return super().formfield_for_foreignkey(db_field, request, **kwargs)
 
 
 @admin.register(Round)

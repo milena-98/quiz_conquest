@@ -1,6 +1,6 @@
 from django.conf import settings
 from django.core.exceptions import ValidationError
-from django.db import models
+from django.db import models, transaction
 from django.db.models import Q
 from django.db.models.signals import m2m_changed
 from django.dispatch import receiver
@@ -16,13 +16,15 @@ from .territory_rules import (
 
 class Game(models.Model):
     WAITING = 'waiting'
-    IN_PROGRESS = 'in_progress'
+    ACTIVE = 'active'
+    # Keep the older M03 constant usable while storing the M05 status value.
+    IN_PROGRESS = ACTIVE
     FINISHED = 'finished'
     CANCELLED = 'cancelled'
 
     STATUS_CHOICES = [
         (WAITING, 'Waiting'),
-        (IN_PROGRESS, 'In Progress'),
+        (ACTIVE, 'Active'),
         (FINISHED, 'Finished'),
         (CANCELLED, 'Cancelled'),
     ]
@@ -39,6 +41,38 @@ class Game(models.Model):
 
     class Meta:
         ordering = ['-created_at']
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            previous_status = Game.objects.filter(pk=self.pk).values_list('status', flat=True).first()
+            if previous_status != self.ACTIVE and self.status == self.ACTIVE:
+                raise ValidationError({'status': 'Use the game initialization operation to activate a game.'})
+            if self.status == self.WAITING and (
+                previous_status == self.ACTIVE or self.has_initialized_state
+            ):
+                raise ValidationError({'status': 'An initialized game cannot return to waiting.'})
+        elif self.status == self.ACTIVE:
+            raise ValidationError({'status': 'A game must be initialized before it can become active.'})
+        return super().save(*args, **kwargs)
+
+    @property
+    def has_initialized_state(self):
+        return (
+            self.status == self.ACTIVE
+            or Territory.objects.filter(game_id=self.pk).exists()
+            or Capital.objects.filter(Q(player__game_id=self.pk) | Q(territory__game_id=self.pk)).exists()
+        )
+
+    def delete(self, *args, **kwargs):
+        if not self.pk:
+            return super().delete(*args, **kwargs)
+        with transaction.atomic():
+            current = Game.objects.select_for_update().filter(pk=self.pk).first()
+            if current is None:
+                return (0, {})
+            if current.has_initialized_state:
+                raise ValidationError('An initialized game cannot be deleted.')
+            return super().delete(*args, **kwargs)
 
     def __str__(self):
         return f'Game #{self.pk} by {self.created_by}'
@@ -72,6 +106,12 @@ class GamePlayer(models.Model):
         constraints = [
             models.UniqueConstraint(fields=['game', 'user'], name='unique_game_player_per_game'),
             models.UniqueConstraint(fields=['game', 'player_order'], name='unique_game_player_order'),
+            models.UniqueConstraint(fields=['game', 'color'], name='unique_game_player_color_per_game'),
+            models.CheckConstraint(condition=Q(score__gte=0), name='game_player_score_nonnegative'),
+            models.CheckConstraint(
+                condition=Q(color__in=('red', 'blue', 'green', 'yellow')),
+                name='game_player_color_is_valid',
+            ),
         ]
         ordering = ['game__id', 'player_order']
 
@@ -90,8 +130,61 @@ class GamePlayer(models.Model):
             raise ValidationError({'game': 'A player cannot be moved away from their capital game.'})
 
     def save(self, *args, **kwargs):
-        self._validate_territory_relationships()
-        return super().save(*args, **kwargs)
+        with transaction.atomic():
+            original_game_id = None
+            if self.pk:
+                original_game_id = GamePlayer.objects.filter(pk=self.pk).values_list('game_id', flat=True).first()
+                if original_game_id is None:
+                    raise ValidationError('This player record no longer exists.')
+
+            game_ids = {self.game_id}
+            if original_game_id is not None:
+                game_ids.add(original_game_id)
+            locked_games = {
+                game.pk: game
+                for game in Game.objects.select_for_update().filter(pk__in=game_ids).order_by('pk')
+            }
+            game = locked_games.get(self.game_id)
+            if game is None:
+                return super().save(*args, **kwargs)
+
+            original = None
+            if self.pk:
+                original = GamePlayer.objects.select_for_update().filter(pk=self.pk).values(
+                    'game_id', 'user_id', 'color', 'player_order', 'is_active',
+                ).first()
+                if original is None or original['game_id'] != original_game_id:
+                    raise ValidationError('The player changed concurrently; reload and retry.')
+                identity_changed = any(
+                    original[field] != getattr(self, field)
+                    for field in ('game_id', 'user_id', 'color', 'player_order', 'is_active')
+                )
+            else:
+                identity_changed = True
+
+            if identity_changed and any(
+                locked_games[game_id].has_initialized_state
+                for game_id in game_ids
+                if game_id in locked_games
+            ):
+                raise ValidationError('Players cannot be added or changed after game initialization.')
+            self._validate_territory_relationships()
+            return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        if not self.pk:
+            return super().delete(*args, **kwargs)
+        with transaction.atomic():
+            game_id = GamePlayer.objects.filter(pk=self.pk).values_list('game_id', flat=True).first()
+            if game_id is None:
+                return (0, {})
+            game = Game.objects.select_for_update().get(pk=game_id)
+            current = GamePlayer.objects.select_for_update().filter(pk=self.pk).first()
+            if current is None:
+                return (0, {})
+            if game.has_initialized_state:
+                raise ValidationError('Players cannot be removed after game initialization.')
+            return super().delete(*args, **kwargs)
 
     def get_territories(self):
         return territories_for_player(self)

@@ -34,8 +34,10 @@ class WaitingRoomApiTests(TestCase):
         busy_users = [self.make_user('waiting'), self.make_user('active')]
         completed_user = self.make_user('completed')
         for user, game_status in zip(busy_users, (Game.WAITING, Game.IN_PROGRESS)):
-            game = Game.objects.create(created_by=user, status=game_status)
+            game = Game.objects.create(created_by=user, status=Game.WAITING)
             GamePlayer.objects.create(game=game, user=user, player_order=1)
+            if game_status == Game.ACTIVE:
+                Game.objects.filter(pk=game.pk).update(status=Game.ACTIVE)
         finished_game = Game.objects.create(created_by=completed_user, status=Game.FINISHED)
         GamePlayer.objects.create(game=finished_game, user=completed_user, player_order=1)
 
