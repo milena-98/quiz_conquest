@@ -148,23 +148,48 @@ round = advance_round(round.pk)
 
 `GameStage` пази етапите 1–6, а `GameStageTurn` пази три позиции и пермутацията от атакуващи за всеки етап. Един `Round.stage_turn` свързва най-много един действителен боен рунд с позицията. Редът се създава веднъж чрез `games.stages.create_next_stage(game)` и остава записан при повторни извиквания. Само последната позиция на активния етап може да създаде рунд; `create_battle` отказва друг атакуващ, връща същия рунд при повторен опит със същата цел и отказва опит да се подмени вече фиксираната цел.
 
+Планът се съхранява отделно от действителните рундове, за да се запише случайният ред веднъж, включително преди съответните атаки да започнат. Това позволява възстановяване на следващия атакуващ след презареждане и означава, че предварително планирана, но неизпълнена позиция не се брои за атака. Връзката `Round.stage_turn` прави изпълнението проверимо, без да се създават три празни рунда в началото на етапа.
+
 `games.stages.get_game_progress(game)` възстановява фазата, етапа, позицията и следващия атакуващ от базата. В `conquest` фазата има свободна територия или неизпълнено право. При пълна карта и изпълнени права връща `attacks`; след 18 свързани приключени рунда връща `expected_final`. Незавършен кръгъл въпрос остава вътре в една позиция. Рунд без победител приключва позицията, а грешен вход, липсващ начален въпрос или rollback не я използва. Непоследователни планове и рундове водят до `GameStageOperationError.reason == 'inconsistent_state'`.
 
-Примерно възстановяване на шестте подредби и всичките 18 позиции след играта:
+Примерно възстановяване по средата на етапа след повторно зареждане на игровия обект:
 
 ```python
-from games.models import GameStage
+from games.models import Game
 from games.stages import get_game_progress
 
-for stage in GameStage.objects.filter(game_id=game_id).order_by('number'):
-    order = list(stage.turns.order_by('position').values_list('attacker_id', flat=True))
-    print(stage.number, order)
-
-progress = get_game_progress(game_id)
-print(progress.phase, progress.stage_number, progress.position, progress.next_attacker)
+game = Game.objects.get(pk=game_id)
+progress = get_game_progress(game)
+next_attacker_id = progress.next_attacker.pk if progress.next_attacker else None
+print(progress.phase, progress.stage_number, progress.position, next_attacker_id)
 ```
 
-Позициите изпълняват точно по една атака от всеки играч на етап. `Round.number` продължава общата номерация, а `GameStage.number` и `GameStageTurn.position` са отделни броячи. Рунд без `stage_turn` остава исторически и не изпълнява позиция. Приключването на третата позиция и промяната на етапа се записват в същата транзакция; повторен опит не повтаря награда или ход.
+След завършване на играта същите записи дават проверима следа на шестте пермутации и 18-те действителни позиции. Този код отпечатва планирания нападател, статуса на позицията и свързания рунд; тире означава позиция, за която рунд още не е създаден:
+
+```python
+from games.models import GameStage, Round
+
+stages = GameStage.objects.filter(game_id=game_id).order_by('number')
+rounds_by_turn = {
+    round_obj.stage_turn_id: round_obj
+    for round_obj in Round.objects.filter(
+        stage_turn__stage__game_id=game_id,
+    ).select_related('stage_turn').order_by('number')
+}
+
+for stage in stages:
+    turns = stage.turns.select_related('attacker').order_by('position')
+    order = [turn.attacker_id for turn in turns]
+    print(f'Stage {stage.number} order: {order}')
+    for turn in turns:
+        round_obj = rounds_by_turn.get(turn.pk)
+        round_label = f'round {round_obj.number} ({round_obj.status})' if round_obj else '—'
+        print(f'  position {turn.position}: attacker {turn.attacker_id}; {turn.status}; {round_label}')
+```
+
+Позициите изпълняват точно по една атака от всеки играч на етап. `Round.number` продължава общата номерация, а `GameStage.number` и `GameStageTurn.position` са отделни броячи. Рунд без `stage_turn` остава исторически и не изпълнява позиция. Приключването на третата позиция и промяната на етапа се записват в същата транзакция; повторен опит не повтаря награда или ход. Тестът `test_full_execution_has_six_saved_permutations_and_exactly_eighteen_attacks` изпълнява и проверява следата за шестте етапа и всичките 18 свързани рунда.
+
+Пример за противоречиви данни: позиция 1 от етапа планира играч A, но свързаният рунд сочи играч B като нападател. Тестът `test_conflicting_round_link_is_refused_as_inconsistent_state` създава точно това несъответствие и проверява отказ с `inconsistent_state`. Операцията трябва да спре, защото прескачането би изгубило планиран ход, а повторението би могло да изпълни ход за грешния участник и да наруши броя от 18 атаки. Планът и рундът трябва да съвпадат, преди да се определи следващата позиция.
 
 ## Финализиране и резултат (M10)
 
