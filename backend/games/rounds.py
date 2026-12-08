@@ -13,6 +13,8 @@ from questions.models import AnswerOption, ChoiceQuestion, NumericQuestion
 from .models import (
     Game,
     GamePlayer,
+    GameStage,
+    GameStageTurn,
     RoundQuestionOption,
     Round,
     RoundAnswer,
@@ -179,6 +181,8 @@ def create_round(game_or_id):
             players = list(game.players.select_for_update().select_related('user').order_by('player_order'))
             if len(players) != 3 or len({player.user_id for player in players}) != 3:
                 raise _operation_error('invalid_players', 'An active game needs exactly three distinct player records.')
+            if GameStage.objects.filter(game=game).exists():
+                raise _operation_error('attacks_started', 'City-capture rounds cannot be created after attack stages begin.')
             if Round.objects.filter(game=game, status__in=(Round.PENDING, Round.ACTIVE)).exists():
                 raise _operation_error('unfinished_round_exists', 'The game already has an unfinished round.')
             if TerritoryCaptureRight.objects.filter(game=game, status=TerritoryCaptureRight.PENDING).exists():
@@ -254,6 +258,12 @@ def start_round(round_or_id):
             round_obj.status = Round.ACTIVE
             round_obj.started_at = now
             round_obj.save(update_fields=('status', 'started_at'))
+            if round_obj.stage_turn_id:
+                turn = round_obj.stage_turn
+                if turn.status != turn.PLANNED:
+                    raise _operation_error('invalid_state', 'The planned attack position is not available to start.')
+                turn.status = turn.ACTIVE
+                turn.save(update_fields=('status',))
             return question
     except RoundOperationError:
         raise
@@ -570,6 +580,18 @@ def _complete_battle(round_obj, now, winner_id=None, reason=''):
         'capture_points_awarded', 'winner_score_before', 'winner_score_after',
         'target_score_before', 'target_score_after',
     ))
+    if round_obj.stage_turn_id:
+        turn = GameStageTurn.objects.select_for_update().get(pk=round_obj.stage_turn_id)
+        if turn.status != turn.ACTIVE:
+            raise _operation_error('inconsistent_state', 'The completed attack is not the active planned position.')
+        turn.status = turn.COMPLETED
+        turn.completed_at = now
+        turn.save(update_fields=('status', 'completed_at'))
+        if turn.position == 3:
+            stage = GameStage.objects.select_for_update().get(pk=turn.stage_id)
+            stage.status = stage.COMPLETED
+            stage.completed_at = now
+            stage.save(update_fields=('status', 'completed_at'))
 
 
 def _advance_battle(round_obj, question, now):

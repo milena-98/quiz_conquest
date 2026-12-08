@@ -4,6 +4,8 @@ from .models import (
     Capital,
     Game,
     GamePlayer,
+    GameStage,
+    GameStageTurn,
     Round,
     RoundAnswer,
     RoundQuestion,
@@ -64,6 +66,32 @@ class RoundAdmin(admin.ModelAdmin):
         if obj and obj.round_type in (Round.CITY_CAPTURE, Round.BATTLE, Round.CAPITAL_ATTACK):
             return tuple(field.name for field in self.model._meta.fields)
         return super().get_readonly_fields(request, obj)
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(GameStage)
+class GameStageAdmin(admin.ModelAdmin):
+    list_display = ('game', 'number', 'status', 'created_at', 'completed_at')
+    list_filter = ('status', 'number')
+    readonly_fields = tuple(field.name for field in GameStage._meta.fields)
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(GameStageTurn)
+class GameStageTurnAdmin(admin.ModelAdmin):
+    list_display = ('stage', 'position', 'attacker', 'status', 'completed_at')
+    list_filter = ('stage__game', 'stage__number', 'status')
+    readonly_fields = tuple(field.name for field in GameStageTurn._meta.fields)
+
+    def has_add_permission(self, request):
+        return False
 
     def has_delete_permission(self, request, obj=None):
         return False

@@ -18,6 +18,7 @@ from games.rounds import (
     submit_answer,
     submit_choice_answer,
 )
+from games.stages import create_next_stage
 from questions.models import AnswerOption, Category, ChoiceQuestion, NumericQuestion
 
 
@@ -94,12 +95,25 @@ class BattleTests(TestCase):
         ]
 
     def create_started_battle(self, target=None):
+        self.ensure_stage()
         round_obj = create_battle(self.game, self.attacker, target or self.target)
         with patch('games.rounds.timezone.now', return_value=self.now):
             question = start_round(round_obj)
         round_obj.refresh_from_db()
         question.refresh_from_db()
         return round_obj, question
+
+    def ensure_stage(self):
+        if self.game.stages.exists():
+            return self.game.stages.get(number=1)
+
+        class KeepPlayerOrder:
+            @staticmethod
+            def shuffle(players):
+                return None
+
+        with patch('games.stages.random.SystemRandom', return_value=KeepPlayerOrder()):
+            return create_next_stage(self.game)
 
     def answer_choice(self, question, player, correct, at=None):
         option = question.options.filter(is_correct_snapshot=correct).first()
@@ -120,6 +134,7 @@ class BattleTests(TestCase):
 
     def test_create_battle_fixes_target_derives_defender_and_excludes_third_player(self):
         choice, _options = self.add_choice_questions()[0]
+        self.ensure_stage()
         round_obj = create_battle(self.game, self.attacker, self.target)
         question = round_obj.current_question
         self.assertEqual(round_obj.round_type, Round.BATTLE)
@@ -133,6 +148,7 @@ class BattleTests(TestCase):
 
     def test_target_validation_rejects_own_free_foreign_nonadjacent_and_wrong_defender(self):
         self.add_choice_questions(6)
+        self.ensure_stage()
         own = Territory.objects.filter(game=self.game, owner=self.attacker).exclude(pk=self.capitals[self.attacker.pk].territory_id).first()
         with self.assertRaises(BattleOperationError) as caught:
             create_battle(self.game, self.attacker, own)
@@ -433,6 +449,7 @@ class BattleTests(TestCase):
         invalid = ChoiceQuestion.objects.create(category=self.category, text='Not enough options?')
         for index in range(3):
             AnswerOption.objects.create(question=invalid, text=f'Invalid option {index + 1}', is_correct=index == 0)
+        self.ensure_stage()
         with self.assertRaises(BattleOperationError) as caught:
             create_battle(self.game, self.attacker, self.target)
         self.assertEqual(caught.exception.reason, 'no_question_available')
@@ -471,6 +488,13 @@ class ConcurrentBattleAdvanceTests(TransactionTestCase):
         NumericQuestion.objects.create(category=category, text='Concurrent numeric?', correct_answer=0)
         for index in range(4):
             AnswerOption.objects.create(question=choice, text=f'Concurrent option {index + 1}', is_correct=index == 0)
+        class KeepPlayerOrder:
+            @staticmethod
+            def shuffle(ordered_players):
+                return None
+
+        with patch('games.stages.random.SystemRandom', return_value=KeepPlayerOrder()):
+            create_next_stage(game)
         round_obj = create_battle(game, attacker, target)
         with patch('games.rounds.timezone.now', return_value=now):
             question = start_round(round_obj)

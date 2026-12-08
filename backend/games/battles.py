@@ -8,11 +8,14 @@ from .models import (
     Capital,
     Game,
     GamePlayer,
+    GameStage,
+    GameStageTurn,
     Round,
     Territory,
     TerritoryCaptureRight,
 )
 from .rounds import _create_choice_round_question, _choose_choice_question
+from .stages import GameStageOperationError, _phase_prerequisites, _validate_stage_data
 from .territories import validate_game_map
 
 
@@ -62,16 +65,47 @@ def create_battle(game_or_id, attacker_or_id, target_territory_or_id, defender_o
                     raise _error('not_participant', 'The attacker does not belong to this game.')
                 raise _error('player_not_found', 'The attacker record does not exist.')
 
-            if Round.objects.filter(game=game, status__in=(Round.PENDING, Round.ACTIVE)).exists():
-                raise _error('unfinished_round_exists', 'The game already has an unfinished round.')
             if TerritoryCaptureRight.objects.filter(game=game, status=TerritoryCaptureRight.PENDING).exists():
                 raise _error('capture_rights_pending', 'All territory choices from the previous round must be used first.')
+            if Round.objects.filter(
+                game=game,
+                status__in=(Round.PENDING, Round.ACTIVE),
+                round_type=Round.CITY_CAPTURE,
+            ).exists():
+                raise _error('unfinished_round_exists', 'Finish the city-capture round before beginning attacks.')
             try:
                 validate_game_map(game)
             except ValidationError as exc:
                 raise _error('map_not_ready', 'The game map is incomplete or invalid.') from exc
             if Territory.objects.filter(game=game, owner__isnull=True).exists():
                 raise _error('map_not_full', 'A battle can start only after every territory has an owner.')
+
+            try:
+                _planned_players, stages = _validate_stage_data(game)
+                _phase_prerequisites(game, stages)
+            except GameStageOperationError as exc:
+                raise _error(exc.reason, str(exc)) from exc
+            if not stages or stages[-1].status != GameStage.ACTIVE:
+                raise _error('stage_not_started', 'Create the next attack stage before starting a battle.')
+            stage = GameStage.objects.select_for_update().get(pk=stages[-1].pk)
+            turn = GameStageTurn.objects.select_for_update().filter(
+                stage=stage,
+                status__in=(GameStageTurn.PLANNED, GameStageTurn.ACTIVE),
+            ).order_by('position').first()
+            if turn is None:
+                raise _error('stage_complete', 'All positions in this stage are complete; create the next stage.')
+            if attacker.pk != turn.attacker_id:
+                raise _error('wrong_attacker', 'Only the attacker planned for the current position may act.')
+
+            existing_round = Round.objects.filter(stage_turn=turn).first()
+            if existing_round is not None:
+                if existing_round.target_territory_id != target_id:
+                    raise _error('position_already_started', 'The current position already has a fixed target.')
+                if supplied_defender_id is not None and supplied_defender_id != existing_round.defender_id:
+                    raise _error('defender_mismatch', 'The supplied defender must own the fixed target.')
+                return existing_round
+            if Round.objects.filter(game=game, status__in=(Round.PENDING, Round.ACTIVE)).exists():
+                raise _error('unfinished_round_exists', 'Finish the current round before starting another attack.')
 
             target = Territory.objects.select_for_update().filter(pk=target_id).first()
             if target is None:
@@ -113,6 +147,7 @@ def create_battle(game_or_id, attacker_or_id, target_territory_or_id, defender_o
                 defender=defender,
                 target_territory=target,
                 target_capital=capital,
+                stage_turn=turn,
             )
             _create_choice_round_question(
                 round_obj,
@@ -123,6 +158,8 @@ def create_battle(game_or_id, attacker_or_id, target_territory_or_id, defender_o
             return round_obj
     except BattleOperationError:
         raise
+    except GameStageOperationError as exc:
+        raise _error(exc.reason, str(exc)) from exc
     except (IntegrityError, OperationalError) as exc:
         raise _error('concurrent_access', 'Another game operation changed this battle; retry.') from exc
     except ValidationError as exc:

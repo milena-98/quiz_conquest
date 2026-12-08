@@ -202,6 +202,141 @@ class GamePlayer(models.Model):
         return f'{self.user} in Game #{self.game_id}'
 
 
+class GameStage(models.Model):
+    ACTIVE = 'active'
+    COMPLETED = 'completed'
+    STATUS_CHOICES = [(ACTIVE, 'Active'), (COMPLETED, 'Completed')]
+    MAX_STAGES = 6
+
+    game = models.ForeignKey(Game, on_delete=models.CASCADE, related_name='stages')
+    number = models.PositiveSmallIntegerField()
+    status = models.CharField(max_length=16, choices=STATUS_CHOICES, default=ACTIVE)
+    created_at = models.DateTimeField(auto_now_add=True)
+    completed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ('game_id', 'number')
+        constraints = [
+            models.UniqueConstraint(fields=('game', 'number'), name='unique_stage_number_per_game'),
+            models.UniqueConstraint(
+                fields=('game',),
+                condition=Q(status='active'),
+                name='one_active_stage_per_game',
+            ),
+            models.CheckConstraint(condition=Q(number__gte=1, number__lte=6), name='stage_number_1_to_6'),
+        ]
+
+    def clean(self):
+        super().clean()
+        if self.number < 1 or self.number > self.MAX_STAGES:
+            raise ValidationError({'number': 'A game has at most six stages.'})
+        if self.status == self.COMPLETED and self.completed_at is None:
+            raise ValidationError({'completed_at': 'A completed stage needs a completion time.'})
+        if self.status == self.COMPLETED and self.pk and (
+            self.turns.filter(status=GameStageTurn.COMPLETED).count() != 3
+        ):
+            raise ValidationError({'status': 'A stage completes only after all three positions complete.'})
+        if self.status == self.ACTIVE and self.completed_at is not None:
+            raise ValidationError({'completed_at': 'An active stage cannot have a completion time.'})
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            previous = GameStage.objects.filter(pk=self.pk).first()
+            if previous:
+                if (previous.game_id, previous.number) != (self.game_id, self.number):
+                    raise ValidationError('A stage cannot change its game or number.')
+                if previous.status != self.status and (previous.status, self.status) != (self.ACTIVE, self.COMPLETED):
+                    raise ValidationError({'status': 'A stage may only move active → completed.'})
+                if previous.status == self.COMPLETED and previous.completed_at != self.completed_at:
+                    raise ValidationError('A completed stage is immutable.')
+        elif self.status != self.ACTIVE:
+            raise ValidationError({'status': 'A stage must be created active.'})
+        self.full_clean(validate_constraints=False)
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValidationError('Attack stages are persistent plans and cannot be deleted individually.')
+
+    def __str__(self):
+        return f'Stage {self.number} for Game #{self.game_id}'
+
+
+class GameStageTurn(models.Model):
+    PLANNED = 'planned'
+    ACTIVE = 'active'
+    COMPLETED = 'completed'
+    STATUS_CHOICES = [(PLANNED, 'Planned'), (ACTIVE, 'Active'), (COMPLETED, 'Completed')]
+
+    stage = models.ForeignKey(GameStage, on_delete=models.CASCADE, related_name='turns')
+    position = models.PositiveSmallIntegerField()
+    attacker = models.ForeignKey(GamePlayer, on_delete=models.PROTECT, related_name='stage_attacks')
+    status = models.CharField(max_length=16, choices=STATUS_CHOICES, default=PLANNED)
+    completed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ('stage_id', 'position')
+        constraints = [
+            models.UniqueConstraint(fields=('stage', 'position'), name='unique_stage_position'),
+            models.UniqueConstraint(fields=('stage', 'attacker'), name='unique_stage_attacker'),
+            models.UniqueConstraint(
+                fields=('stage',),
+                condition=Q(status='active'),
+                name='one_active_turn_per_stage',
+            ),
+            models.CheckConstraint(condition=Q(position__gte=1, position__lte=3), name='stage_position_1_to_3'),
+        ]
+
+    @property
+    def game_id(self):
+        return self.stage.game_id
+
+    def clean(self):
+        super().clean()
+        if self.position < 1 or self.position > 3:
+            raise ValidationError({'position': 'A stage has three attack positions.'})
+        if self.stage_id and self.attacker_id and self.attacker.game_id != self.stage.game_id:
+            raise ValidationError({'attacker': 'The planned attacker must belong to this game.'})
+        if self.status == self.COMPLETED and self.completed_at is None:
+            raise ValidationError({'completed_at': 'A completed position needs a completion time.'})
+        if self.status != self.COMPLETED and self.completed_at is not None:
+            raise ValidationError({'completed_at': 'Only a completed position has a completion time.'})
+        if self.pk:
+            linked_round_status = Round.objects.filter(stage_turn_id=self.pk).values_list('status', flat=True).first()
+            expected_round_status = {
+                self.PLANNED: (None, Round.PENDING),
+                self.ACTIVE: (Round.ACTIVE,),
+                self.COMPLETED: (Round.COMPLETED,),
+            }[self.status]
+            if linked_round_status not in expected_round_status:
+                raise ValidationError({'status': 'The position status must match its linked round.'})
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            previous = GameStageTurn.objects.filter(pk=self.pk).first()
+            if previous:
+                if (previous.stage_id, previous.position, previous.attacker_id) != (
+                    self.stage_id, self.position, self.attacker_id,
+                ):
+                    raise ValidationError('A planned attack position cannot be reassigned.')
+                if previous.status != self.status and (previous.status, self.status) not in (
+                    (self.PLANNED, self.ACTIVE),
+                    (self.ACTIVE, self.COMPLETED),
+                ):
+                    raise ValidationError({'status': 'An attack position cannot move backwards.'})
+                if previous.status == self.COMPLETED and previous.completed_at != self.completed_at:
+                    raise ValidationError('A completed attack position is immutable.')
+        elif self.status != self.PLANNED:
+            raise ValidationError({'status': 'An attack position must be created planned.'})
+        self.full_clean(validate_constraints=False)
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValidationError('Planned attack positions cannot be deleted individually.')
+
+    def __str__(self):
+        return f'Stage {self.stage.number}, position {self.position}'
+
+
 class Round(models.Model):
     PENDING = 'pending'
     ACTIVE = 'active'
@@ -298,6 +433,13 @@ class Round(models.Model):
         on_delete=models.PROTECT,
         related_name='attack_rounds',
     )
+    stage_turn = models.OneToOneField(
+        GameStageTurn,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name='round',
+    )
     started_at = models.DateTimeField(null=True, blank=True)
     finished_at = models.DateTimeField(null=True, blank=True)
     completed_at = models.DateTimeField(null=True, blank=True)
@@ -354,6 +496,8 @@ class Round(models.Model):
         super().clean()
         if self.number <= 0:
             raise ValidationError({'number': 'Round number must be greater than zero.'})
+        if self.stage_turn_id and self.round_type not in (self.BATTLE, self.CAPITAL_ATTACK):
+            raise ValidationError({'stage_turn': 'Only an attack round can occupy a stage position.'})
 
         if self.round_type in (self.BATTLE, self.CAPITAL_ATTACK):
             if self.question_type != self.CHOICE or not self.choice_question_id or self.numeric_question_id:
@@ -376,6 +520,17 @@ class Round(models.Model):
                     raise ValidationError({'target_capital': 'A capital attack must target the defender’s capital.'})
             elif self.target_capital_id:
                 raise ValidationError({'target_capital': 'An ordinary battle cannot have a capital target.'})
+            if self.stage_turn_id:
+                turn = self.stage_turn
+                if turn.game_id != self.game_id or turn.attacker_id != self.attacker_id:
+                    raise ValidationError({'stage_turn': 'The attack must match its planned game position and attacker.'})
+                if self.status == self.PENDING:
+                    if turn.stage.status != GameStage.ACTIVE or turn.status != GameStageTurn.PLANNED:
+                        raise ValidationError({'stage_turn': 'A new round must use the next planned position.'})
+                    if turn.stage.turns.filter(position__lt=turn.position).exclude(
+                        status=GameStageTurn.COMPLETED,
+                    ).exists():
+                        raise ValidationError({'stage_turn': 'Earlier positions must complete before this round is created.'})
             if self.status == self.COMPLETED:
                 if self.completed_at is None or self.finished_at is None or self.winner_id not in (None, self.attacker_id, self.defender_id):
                     raise ValidationError({'winner': 'A completed battle needs a valid winner or no winner.'})
@@ -541,7 +696,7 @@ class Round(models.Model):
                     immutable_battle_fields = (
                         'game_id', 'number', 'round_type', 'question_type', 'choice_question_id',
                         'numeric_question_id', 'attacker_id', 'defender_id', 'target_territory_id',
-                        'target_capital_id',
+                        'target_capital_id', 'stage_turn_id',
                     )
                     if any(getattr(previous, field) != getattr(self, field) for field in immutable_battle_fields):
                         raise ValidationError('Battle participants, type, and target cannot change after creation.')

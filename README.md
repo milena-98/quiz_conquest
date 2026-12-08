@@ -115,7 +115,7 @@ right = choose_territory(game_or_id=42, player_or_id=101, territory_or_id=option
 
 ## Битки (M08)
 
-`games.battles.create_battle(game, attacker, target, defender=None)` създава битка между атакуващия и собственика на избраната цел. Играта трябва да е активна, картата да е пълна и валидна, да няма друг незавършен рунд или неизползвани права за територия. Целта трябва да е чуждо владение от същата игра и да граничи с поне едно владение на атакуващия. Защитникът се определя от текущия owner; подаден `defender` служи само за проверка и трябва да съвпада. Няма автоматичен избор на несъседна цел. Обикновена територия създава `battle`, а столица — `capital_attack`.
+`games.battles.create_battle(game, attacker, target, defender=None)` създава битка между атакуващия и собственика на избраната цел. След M09 операцията изисква активен етап и атакуващия от текущата му позиция. Играта трябва да е активна, картата да е пълна и валидна, да няма друг незавършен рунд или неизползвани права за територия. Целта трябва да е чуждо владение от същата игра и да граничи с поне едно владение на атакуващия. Защитникът се определя от текущия owner; подаден `defender` служи само за проверка и трябва да съвпада. Няма автоматичен избор на несъседна цел. Обикновена територия създава `battle`, а столица — `capital_attack`.
 
 Изборният вход се приема чрез `games.rounds.submit_choice_answer(question, player, answer_option)`; числовият вход използва M06 `submit_answer`. И двата типа следват същите операции `start_round` и `advance_round`, два участника, срок от 10 секунди и най-много три въпроса за целия рунд. Един верен избор определя победителя. Два верни избора създават числов въпрос за същите двама играчи; нула верни създава нов изборен въпрос за тях. След първия числов въпрос остават само числови tie-break въпроси. Те сравняват близостта и времето, като класират само първото място. При липса на победител причината е `no_winner_question_limit` или `no_winner_bank_exhausted`; лимитът има предимство пред проверката на банката.
 
@@ -124,7 +124,10 @@ right = choose_territory(game_or_id=42, player_or_id=101, territory_or_id=option
 ```python
 from games.battles import create_battle
 from games.rounds import advance_round, start_round, submit_answer, submit_choice_answer
+from games.stages import create_next_stage, get_game_progress
 
+create_next_stage(game_id)
+attacker_id = get_game_progress(game_id).next_attacker.pk
 round = create_battle(game_id, attacker_id, target_territory_id)
 question = start_round(round.pk)
 submit_choice_answer(question.pk, attacker_id, correct_option_id)
@@ -140,6 +143,28 @@ round = advance_round(round.pk)
 Представянето пази за всеки `RoundQuestion` отделен `question_type` и конкретна nullable връзка към `ChoiceQuestion` или `NumericQuestion`. Уникалните ограничения са условни за съответния модел, затова еднакви числови ID не смесват типовете. Записът отговор сочи към точно една стъпка; изборният отговор сочи и към snapshot ред за избраната опция. `RoundQuestion` пази копие на текста и верния числов отговор, а `RoundQuestionOption` — позицията, текста и верността на четирите избора. Така последователността и приетите отговори остават обясними дори ако първоначалната банка бъде редактирана.
 
 При победа атакуващият в `battle` получава 5 точки за победа плюс новия `Territory.score`; целта сменя owner и score нараства с 1. Победилият защитник получава 5 точки, а територията остава същата. `capital_attack` дава 5 точки на победителя, без промяна на owner, score или връзките на столицата и без промяна на `Capital.health`. Рундът, наградата и евентуалната смяна на целта се записват в една транзакция. Ако owner вече не е записаният защитник, `advance_round` отказва с `RoundOperationError.reason == 'battle_target_changed'`; транзакцията връща крайния въпрос в активен статус и запазва по-рано приетите отговори.
+
+## Етапи и ходове (M09)
+
+`GameStage` пази етапите 1–6, а `GameStageTurn` пази три позиции и пермутацията от атакуващи за всеки етап. Един `Round.stage_turn` свързва най-много един действителен боен рунд с позицията. Редът се създава веднъж чрез `games.stages.create_next_stage(game)` и остава записан при повторни извиквания. Само последната позиция на активния етап може да създаде рунд; `create_battle` отказва друг атакуващ, връща същия рунд при повторен опит със същата цел и отказва опит да се подмени вече фиксираната цел.
+
+`games.stages.get_game_progress(game)` възстановява фазата, етапа, позицията и следващия атакуващ от базата. В `conquest` фазата има свободна територия или неизпълнено право. При пълна карта и изпълнени права връща `attacks`; след 18 свързани приключени рунда връща `expected_final`. Незавършен кръгъл въпрос остава вътре в една позиция. Рунд без победител приключва позицията, а грешен вход, липсващ начален въпрос или rollback не я използва. Непоследователни планове и рундове водят до `GameStageOperationError.reason == 'inconsistent_state'`.
+
+Примерно възстановяване на шестте подредби и всичките 18 позиции след играта:
+
+```python
+from games.models import GameStage
+from games.stages import get_game_progress
+
+for stage in GameStage.objects.filter(game_id=game_id).order_by('number'):
+    order = list(stage.turns.order_by('position').values_list('attacker_id', flat=True))
+    print(stage.number, order)
+
+progress = get_game_progress(game_id)
+print(progress.phase, progress.stage_number, progress.position, progress.next_attacker)
+```
+
+Позициите изпълняват точно по една атака от всеки играч на етап. `Round.number` продължава общата номерация, а `GameStage.number` и `GameStageTurn.position` са отделни броячи. Рунд без `stage_turn` остава исторически и не изпълнява позиция. Приключването на третата позиция и промяната на етапа се записват в същата транзакция; повторен опит не повтаря награда или ход.
 
 ## Backend
 
