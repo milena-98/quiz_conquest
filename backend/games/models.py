@@ -226,9 +226,13 @@ class Round(models.Model):
     ]
 
     CITY_CAPTURE = 'city_capture'
+    BATTLE = 'battle'
+    CAPITAL_ATTACK = 'capital_attack'
     LEGACY_QUIZ = 'quiz'
     ROUND_TYPE_CHOICES = [
         (CITY_CAPTURE, 'City Capture'),
+        (BATTLE, 'Battle'),
+        (CAPITAL_ATTACK, 'Capital Attack'),
         (LEGACY_QUIZ, 'Legacy Quiz'),
     ]
 
@@ -237,12 +241,14 @@ class Round(models.Model):
     REASON_NO_WINNER_QUESTION_LIMIT = 'no_winner_question_limit'
     REASON_BANK_EXHAUSTED = 'bank_exhausted'
     REASON_NO_WINNER_BANK_EXHAUSTED = 'no_winner_bank_exhausted'
+    REASON_BATTLE_TARGET_CHANGED = 'battle_target_changed'
     COMPLETION_REASON_CHOICES = [
         (REASON_INSUFFICIENT_ANSWERS, 'Insufficient answers'),
         (REASON_QUESTION_LIMIT, 'Question limit reached'),
         (REASON_NO_WINNER_QUESTION_LIMIT, 'Question limit reached without a winner'),
         (REASON_BANK_EXHAUSTED, 'Question bank exhausted'),
         (REASON_NO_WINNER_BANK_EXHAUSTED, 'Question bank exhausted without a winner'),
+        (REASON_BATTLE_TARGET_CHANGED, 'Battle target changed'),
     ]
 
     game = models.ForeignKey(Game, on_delete=models.CASCADE, related_name='rounds')
@@ -264,12 +270,43 @@ class Round(models.Model):
         on_delete=models.PROTECT,
         related_name='rounds_as_numeric',
     )
+    attacker = models.ForeignKey(
+        GamePlayer,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name='attacking_rounds',
+    )
+    defender = models.ForeignKey(
+        GamePlayer,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name='defending_rounds',
+    )
+    target_territory = models.ForeignKey(
+        'Territory',
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name='battle_rounds',
+    )
+    target_capital = models.ForeignKey(
+        'Capital',
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name='attack_rounds',
+    )
     started_at = models.DateTimeField(null=True, blank=True)
     finished_at = models.DateTimeField(null=True, blank=True)
     completed_at = models.DateTimeField(null=True, blank=True)
     free_territories_at_start = models.PositiveSmallIntegerField(null=True, blank=True)
     ranking_places_required = models.PositiveSmallIntegerField(null=True, blank=True)
     victory_points_awarded = models.PositiveSmallIntegerField(default=0)
+    capture_points_awarded = models.PositiveIntegerField(default=0)
+    target_score_before = models.IntegerField(null=True, blank=True)
+    target_score_after = models.IntegerField(null=True, blank=True)
     winner_score_before = models.IntegerField(null=True, blank=True)
     winner_score_after = models.IntegerField(null=True, blank=True)
     resolved_first = models.ForeignKey(
@@ -317,6 +354,74 @@ class Round(models.Model):
         super().clean()
         if self.number <= 0:
             raise ValidationError({'number': 'Round number must be greater than zero.'})
+
+        if self.round_type in (self.BATTLE, self.CAPITAL_ATTACK):
+            if self.question_type != self.CHOICE or not self.choice_question_id or self.numeric_question_id:
+                raise ValidationError({'question_type': 'Battle rounds must begin with a choice question.'})
+            if not self.attacker_id or not self.defender_id or not self.target_territory_id:
+                raise ValidationError('A battle needs an attacker, defender, and target territory.')
+            if self.attacker_id == self.defender_id:
+                raise ValidationError({'defender': 'Attacker and defender must be different players.'})
+            for field in ('attacker', 'defender'):
+                player_id = getattr(self, f'{field}_id')
+                if self.game_id and GamePlayer.objects.filter(pk=player_id).exclude(game_id=self.game_id).exists():
+                    raise ValidationError({field: 'Battle players must belong to the same game.'})
+            target = self.target_territory
+            if self.game_id and target.game_id != self.game_id:
+                raise ValidationError({'target_territory': 'The target must belong to the battle game.'})
+            if self.status == self.PENDING and target.owner_id != self.defender_id:
+                raise ValidationError({'target_territory': 'The target must be owned by the defender when the battle is created.'})
+            if self.round_type == self.CAPITAL_ATTACK:
+                if not self.target_capital_id or self.target_capital.territory_id != self.target_territory_id or self.target_capital.player_id != self.defender_id:
+                    raise ValidationError({'target_capital': 'A capital attack must target the defender’s capital.'})
+            elif self.target_capital_id:
+                raise ValidationError({'target_capital': 'An ordinary battle cannot have a capital target.'})
+            if self.status == self.COMPLETED:
+                if self.completed_at is None or self.finished_at is None or self.winner_id not in (None, self.attacker_id, self.defender_id):
+                    raise ValidationError({'winner': 'A completed battle needs a valid winner or no winner.'})
+                if self.runner_up_id or self.resolved_second_id or self.resolved_first_id != self.winner_id:
+                    raise ValidationError('A battle records only its winner, without ranked places.')
+                if self.winner_id is None and self.completion_reason not in (
+                    self.REASON_NO_WINNER_QUESTION_LIMIT,
+                    self.REASON_NO_WINNER_BANK_EXHAUSTED,
+                ):
+                    raise ValidationError({'completion_reason': 'An undecided battle needs a distinct reason.'})
+                if self.winner_id is not None and self.completion_reason:
+                    raise ValidationError({'completion_reason': 'A decided battle cannot have an incomplete reason.'})
+                expected_capture = self.target_score_after if self.round_type == self.BATTLE and self.winner_id == self.attacker_id else 0
+                if self.winner_id is None:
+                    expected_award = 0
+                else:
+                    expected_award = self.victory_points_awarded + expected_capture
+                if self.victory_points_awarded != (5 if self.winner_id else 0) or self.capture_points_awarded != expected_capture:
+                    raise ValidationError({'victory_points_awarded': 'Battle awards must match the configured victory and capture formulas.'})
+                if self.winner_id:
+                    if self.winner_score_before is None or self.winner_score_after != self.winner_score_before + expected_award:
+                        raise ValidationError({'winner_score_after': 'Battle score snapshots must match the award.'})
+                elif self.winner_score_before is not None or self.winner_score_after is not None:
+                    raise ValidationError({'winner_score_before': 'A battle without a winner cannot receive points.'})
+                if self.round_type == self.BATTLE and self.winner_id == self.attacker_id:
+                    if self.target_score_before is None or self.target_score_after != self.target_score_before + 1:
+                        raise ValidationError({'target_score_after': 'Capturing an ordinary territory increases its score by one.'})
+                elif self.target_score_before is not None or self.target_score_after is not None:
+                    raise ValidationError({'target_score_before': 'Territory score changes are recorded only for successful attacks.'})
+            elif any((
+                self.resolved_first_id,
+                self.resolved_second_id,
+                self.winner_id,
+                self.runner_up_id,
+                self.completed_at,
+                self.finished_at,
+                self.completion_reason,
+                self.victory_points_awarded,
+                self.capture_points_awarded,
+                self.winner_score_before,
+                self.winner_score_after,
+                self.target_score_before,
+                self.target_score_after,
+            )):
+                raise ValidationError('Battle result fields are only set when a battle is completed.')
+            return
 
         if self.round_type == self.CITY_CAPTURE:
             if self.question_type != self.NUMERIC or not self.numeric_question_id or self.choice_question_id:
@@ -427,18 +532,33 @@ class Round(models.Model):
                         'resolved_first_id', 'resolved_second_id', 'winner_id', 'runner_up_id',
                         'completed_at', 'finished_at', 'completion_reason', 'victory_points_awarded',
                         'winner_score_before', 'winner_score_after',
+                        'capture_points_awarded', 'target_score_before', 'target_score_after',
                     )
                 ):
                     raise ValidationError('A completed round result is immutable.')
+                battle_types = (self.BATTLE, self.CAPITAL_ATTACK)
+                if previous.round_type in battle_types or self.round_type in battle_types:
+                    immutable_battle_fields = (
+                        'game_id', 'number', 'round_type', 'question_type', 'choice_question_id',
+                        'numeric_question_id', 'attacker_id', 'defender_id', 'target_territory_id',
+                        'target_capital_id',
+                    )
+                    if any(getattr(previous, field) != getattr(self, field) for field in immutable_battle_fields):
+                        raise ValidationError('Battle participants, type, and target cannot change after creation.')
+                    if previous.status == self.COMPLETED and any(
+                        getattr(previous, field) != getattr(self, field)
+                        for field in ('resolved_first_id', 'winner_id', 'completed_at', 'finished_at', 'completion_reason')
+                    ):
+                        raise ValidationError('A completed battle result is immutable.')
         elif self.status != self.PENDING:
             raise ValidationError({'status': 'A round must be created as pending.'})
-        if self.round_type == self.CITY_CAPTURE:
+        if self.round_type in (self.CITY_CAPTURE, self.BATTLE, self.CAPITAL_ATTACK):
             self.full_clean(validate_constraints=False)
         return super().save(*args, **kwargs)
 
     def delete(self, *args, **kwargs):
-        if self.round_type == self.CITY_CAPTURE:
-            raise ValidationError('City capture rounds are historical records and cannot be deleted individually.')
+        if self.round_type in (self.CITY_CAPTURE, self.BATTLE, self.CAPITAL_ATTACK):
+            raise ValidationError('Resolved game rounds are historical records and cannot be deleted individually.')
         return super().delete(*args, **kwargs)
 
 
@@ -462,6 +582,13 @@ class RoundAnswer(models.Model):
         blank=True,
         on_delete=models.PROTECT,
         related_name='selected_in_answers',
+    )
+    selected_round_question_option = models.ForeignKey(
+        'RoundQuestionOption',
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name='answers',
     )
     numeric_value = models.IntegerField(null=True, blank=True)
     absolute_error = models.PositiveBigIntegerField(null=True, blank=True)
@@ -492,10 +619,25 @@ class RoundAnswer(models.Model):
                 raise ValidationError({'round_question': 'The question must belong to the answer round.'})
             if self.player_id and not question.participants.filter(pk=self.player_id).exists():
                 raise ValidationError({'player': 'The player must participate in this question.'})
-            if self.numeric_value is None or self.selected_option_id is not None:
-                raise ValidationError('City capture answers must contain only an integer value.')
-            if self.absolute_error != abs(self.numeric_value - question.correct_answer_snapshot):
-                raise ValidationError({'absolute_error': 'Error must match the snapshotted answer.'})
+            if question.question_type == Round.NUMERIC:
+                if self.numeric_value is None or self.selected_option_id is not None or self.selected_round_question_option_id is not None:
+                    raise ValidationError('Numeric answers must contain only an integer value.')
+                if self.absolute_error != abs(self.numeric_value - question.correct_answer_snapshot):
+                    raise ValidationError({'absolute_error': 'Error must match the snapshotted answer.'})
+                if self.is_correct != (self.numeric_value == question.correct_answer_snapshot):
+                    raise ValidationError({'is_correct': 'Correctness must match the snapshotted answer.'})
+            elif question.question_type == Round.CHOICE:
+                if self.numeric_value is not None or self.absolute_error is not None:
+                    raise ValidationError('Choice answers cannot contain a numeric value or error.')
+                if not self.selected_option_id or not self.selected_round_question_option_id:
+                    raise ValidationError('Choice answers must reference their source and question snapshot option.')
+                snapshot_option = self.selected_round_question_option
+                if snapshot_option.round_question_id != question.pk or snapshot_option.source_option_id != self.selected_option_id:
+                    raise ValidationError({'selected_round_question_option': 'The option snapshot must belong to this exact question.'})
+                if self.is_correct != snapshot_option.is_correct_snapshot:
+                    raise ValidationError({'is_correct': 'Correctness must match the option snapshot.'})
+            else:
+                raise ValidationError({'round_question': 'The question type is invalid.'})
             return
         if self.round_id and self.player_id and self.round.game_id != self.player.game_id:
             raise ValidationError('The player must belong to the same game as the round.')
@@ -540,17 +682,28 @@ class RoundQuestion(models.Model):
     ]
     MAX_QUESTIONS = 3
     ANSWER_WINDOW = timedelta(seconds=10)
+    QUESTION_TYPE_CHOICES = Round.QUESTION_TYPE_CHOICES
 
     round = models.ForeignKey(Round, on_delete=models.CASCADE, related_name='questions')
     game = models.ForeignKey(Game, on_delete=models.CASCADE, related_name='round_questions')
     sequence = models.PositiveSmallIntegerField()
+    question_type = models.CharField(max_length=20, choices=QUESTION_TYPE_CHOICES, default=Round.NUMERIC)
     numeric_question = models.ForeignKey(
         'questions.NumericQuestion',
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name='round_questions',
+    )
+    choice_question = models.ForeignKey(
+        'questions.ChoiceQuestion',
+        null=True,
+        blank=True,
         on_delete=models.PROTECT,
         related_name='round_questions',
     )
     question_text_snapshot = models.TextField()
-    correct_answer_snapshot = models.IntegerField()
+    correct_answer_snapshot = models.IntegerField(null=True, blank=True)
     target_place_start = models.PositiveSmallIntegerField(default=1)
     target_place_end = models.PositiveSmallIntegerField(default=2)
     participants = models.ManyToManyField(GamePlayer, through='RoundQuestionParticipant', related_name='round_questions')
@@ -567,7 +720,16 @@ class RoundQuestion(models.Model):
                 condition=Q(sequence__gte=1, sequence__lte=3),
                 name='round_question_sequence_1_to_3',
             ),
-            models.UniqueConstraint(fields=['game', 'numeric_question'], name='unique_numeric_question_per_game'),
+            models.UniqueConstraint(
+                fields=['game', 'numeric_question'],
+                condition=Q(numeric_question__isnull=False),
+                name='unique_numeric_question_per_game',
+            ),
+            models.UniqueConstraint(
+                fields=['game', 'choice_question'],
+                condition=Q(choice_question__isnull=False),
+                name='unique_choice_question_per_game',
+            ),
             models.UniqueConstraint(
                 fields=['round'],
                 condition=Q(status='active'),
@@ -591,10 +753,25 @@ class RoundQuestion(models.Model):
             raise ValidationError({'sequence': 'A round may contain one to three questions.'})
         if self.round_id and self.game_id != self.round.game_id:
             raise ValidationError({'game': 'Question and round must belong to the same game.'})
-        if self.round_id and self.round.round_type != Round.CITY_CAPTURE:
-            raise ValidationError({'round': 'Round questions require a city capture round.'})
+        if self.round_id and self.round.round_type not in (Round.CITY_CAPTURE, Round.BATTLE, Round.CAPITAL_ATTACK):
+            raise ValidationError({'round': 'Round questions require a supported game round.'})
         if not self.question_text_snapshot.strip():
             raise ValidationError({'question_text_snapshot': 'Question text cannot be empty.'})
+        if self.question_type == Round.NUMERIC:
+            if not self.numeric_question_id or self.choice_question_id or self.correct_answer_snapshot is None:
+                raise ValidationError({'numeric_question': 'A numeric step needs one numeric source and its answer snapshot.'})
+        elif self.question_type == Round.CHOICE:
+            if not self.choice_question_id or self.numeric_question_id or self.correct_answer_snapshot is not None:
+                raise ValidationError({'choice_question': 'A choice step needs one choice source and no numeric answer snapshot.'})
+        else:
+            raise ValidationError({'question_type': 'Invalid question type.'})
+        if self.sequence == 1 and self.round_id:
+            if self.question_type != self.round.question_type:
+                raise ValidationError({'question_type': 'The first question type must match the round type.'})
+            if self.question_type == Round.NUMERIC and self.numeric_question_id != self.round.numeric_question_id:
+                raise ValidationError({'numeric_question': 'The first numeric question must match its round.'})
+            if self.question_type == Round.CHOICE and self.choice_question_id != self.round.choice_question_id:
+                raise ValidationError({'choice_question': 'The first choice question must match its round.'})
         if self.target_place_start not in (1, 2) or self.target_place_end not in (1, 2):
             raise ValidationError({'target_place_start': 'Only first and second place can be targeted.'})
         if self.target_place_start > self.target_place_end:
@@ -607,6 +784,10 @@ class RoundQuestion(models.Model):
             raise ValidationError({'completed_at': 'A completed question requires a completion time.'})
         if self.status == self.ACTIVE and self.pk and not self.participants.exists():
             raise ValidationError({'participants': 'An active question requires at least one participant.'})
+        if self.question_type == Round.CHOICE and self.status != self.PENDING and self.pk:
+            options = list(self.options.all())
+            if len(options) != 4 or sum(option.is_correct_snapshot for option in options) != 1:
+                raise ValidationError({'options': 'An active choice question needs four snapshots and exactly one correct option.'})
 
     def save(self, *args, **kwargs):
         if self.pk:
@@ -618,8 +799,8 @@ class RoundQuestion(models.Model):
                 ):
                     raise ValidationError({'status': 'Round questions may only move pending → active → completed.'})
                 immutable = (
-                    'round_id', 'game_id', 'sequence', 'numeric_question_id',
-                    'question_text_snapshot', 'correct_answer_snapshot',
+                    'round_id', 'game_id', 'sequence', 'question_type', 'numeric_question_id',
+                    'choice_question_id', 'question_text_snapshot', 'correct_answer_snapshot',
                 )
                 if any(getattr(previous, field) != getattr(self, field) for field in immutable):
                     raise ValidationError('A question snapshot cannot be changed.')
@@ -646,6 +827,58 @@ class RoundQuestion(models.Model):
 
     def __str__(self):
         return f'Question {self.sequence} for Round {self.round_id}'
+
+
+class RoundQuestionOption(models.Model):
+    round_question = models.ForeignKey(RoundQuestion, on_delete=models.CASCADE, related_name='options')
+    source_option = models.ForeignKey(
+        'questions.AnswerOption',
+        on_delete=models.PROTECT,
+        related_name='round_option_snapshots',
+    )
+    position = models.PositiveSmallIntegerField()
+    text_snapshot = models.CharField(max_length=255)
+    is_correct_snapshot = models.BooleanField()
+
+    class Meta:
+        ordering = ('round_question_id', 'position')
+        constraints = [
+            models.UniqueConstraint(fields=('round_question', 'source_option'), name='unique_source_option_per_round_question'),
+            models.UniqueConstraint(fields=('round_question', 'position'), name='unique_option_position_per_round_question'),
+            models.CheckConstraint(condition=Q(position__gte=1, position__lte=4), name='round_option_position_1_to_4'),
+        ]
+
+    def clean(self):
+        super().clean()
+        if self.round_question_id:
+            question = self.round_question
+            if question.question_type != Round.CHOICE:
+                raise ValidationError({'round_question': 'Option snapshots require a choice question.'})
+            if self.source_option_id and self.source_option.question_id != question.choice_question_id:
+                raise ValidationError({'source_option': 'The option must belong to this exact choice question.'})
+        if self.position < 1 or self.position > 4:
+            raise ValidationError({'position': 'Choice option positions range from one to four.'})
+        if not self.text_snapshot.strip():
+            raise ValidationError({'text_snapshot': 'Option text cannot be empty.'})
+
+    def save(self, *args, **kwargs):
+        if not self.pk and self.round_question_id and self.round_question.status != RoundQuestion.PENDING:
+            raise ValidationError('Question option snapshots must be fixed before activation.')
+        self.full_clean(validate_constraints=False)
+        if self.pk and RoundQuestionOption.objects.filter(pk=self.pk).exists():
+            previous = RoundQuestionOption.objects.get(pk=self.pk)
+            if any(
+                getattr(previous, field) != getattr(self, field)
+                for field in ('round_question_id', 'source_option_id', 'position', 'text_snapshot', 'is_correct_snapshot')
+            ):
+                raise ValidationError('Question option snapshots are immutable.')
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValidationError('Question option snapshots are historical records and cannot be deleted individually.')
+
+    def __str__(self):
+        return self.text_snapshot
 
 
 class RoundQuestionParticipant(models.Model):

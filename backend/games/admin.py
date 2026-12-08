@@ -7,6 +7,7 @@ from .models import (
     Round,
     RoundAnswer,
     RoundQuestion,
+    RoundQuestionOption,
     RoundQuestionParticipant,
     Territory,
     TerritoryCaptureRight,
@@ -60,7 +61,7 @@ class RoundAdmin(admin.ModelAdmin):
     actions = None
 
     def get_readonly_fields(self, request, obj=None):
-        if obj and obj.round_type == Round.CITY_CAPTURE:
+        if obj and obj.round_type in (Round.CITY_CAPTURE, Round.BATTLE, Round.CAPITAL_ATTACK):
             return tuple(field.name for field in self.model._meta.fields)
         return super().get_readonly_fields(request, obj)
 
@@ -96,13 +97,37 @@ class RoundQuestionParticipantInline(admin.TabularInline):
         return False
 
 
+class RoundQuestionOptionInline(admin.TabularInline):
+    model = RoundQuestionOption
+    extra = 0
+    can_delete = False
+    readonly_fields = tuple(field.name for field in RoundQuestionOption._meta.fields)
+
+    def has_add_permission(self, request, obj=None):
+        return False
+
+
 @admin.register(RoundQuestion)
 class RoundQuestionAdmin(admin.ModelAdmin):
-    list_display = ('round', 'sequence', 'status', 'target_place_start', 'target_place_end', 'activated_at', 'deadline_at')
-    list_filter = ('status', 'game')
+    list_display = ('round', 'sequence', 'question_type', 'status', 'target_place_start', 'target_place_end', 'activated_at', 'deadline_at')
+    list_filter = ('status', 'question_type', 'game')
     search_fields = ('question_text_snapshot',)
     readonly_fields = tuple(field.name for field in RoundQuestion._meta.fields)
-    inlines = (RoundQuestionParticipantInline,)
+    inlines = (RoundQuestionParticipantInline, RoundQuestionOptionInline)
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(RoundQuestionOption)
+class RoundQuestionOptionAdmin(admin.ModelAdmin):
+    list_display = ('round_question', 'position', 'text_snapshot', 'is_correct_snapshot')
+    list_filter = ('is_correct_snapshot',)
+    search_fields = ('text_snapshot',)
+    readonly_fields = tuple(field.name for field in RoundQuestionOption._meta.fields)
 
     def has_add_permission(self, request):
         return False

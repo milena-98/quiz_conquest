@@ -8,11 +8,12 @@ from django.db import IntegrityError, OperationalError, transaction
 from django.db.models import F, Max
 from django.utils import timezone
 
-from questions.models import NumericQuestion
+from questions.models import AnswerOption, ChoiceQuestion, NumericQuestion
 
 from .models import (
     Game,
     GamePlayer,
+    RoundQuestionOption,
     Round,
     RoundAnswer,
     RoundQuestion,
@@ -70,13 +71,37 @@ def _lock_round(round_id):
 
 
 def _available_questions(game_id):
-    used_ids = RoundQuestion.objects.filter(game_id=game_id).values_list('numeric_question_id', flat=True)
+    used_ids = RoundQuestion.objects.filter(game_id=game_id).exclude(
+        numeric_question_id__isnull=True,
+    ).values_list('numeric_question_id', flat=True)
     return [question for question in NumericQuestion.objects.exclude(pk__in=used_ids) if question.text.strip()]
 
 
 def _choose_question(game_id):
     questions = _available_questions(game_id)
     return random.SystemRandom().choice(questions) if questions else None
+
+
+def _available_choice_questions(game_id):
+    used_ids = RoundQuestion.objects.filter(game_id=game_id).exclude(
+        choice_question_id__isnull=True,
+    ).values_list('choice_question_id', flat=True)
+    candidates = []
+    for question in ChoiceQuestion.objects.exclude(pk__in=used_ids).prefetch_related('answeroption_set'):
+        options = list(question.answeroption_set.all().order_by('pk'))
+        if (
+            question.text.strip()
+            and len(options) == 4
+            and all(option.text.strip() for option in options)
+            and sum(option.is_correct for option in options) == 1
+        ):
+            candidates.append((question, options))
+    return candidates
+
+
+def _choose_choice_question(game_id):
+    candidates = _available_choice_questions(game_id)
+    return random.SystemRandom().choice(candidates) if candidates else None
 
 
 def _accepted_answer_exists(question_id, player_id):
@@ -103,6 +128,44 @@ def _create_round_question(round_obj, question, sequence, player_ids, place_star
         for player_id in sorted(set(player_ids))
     ])
     return q
+
+
+def _create_choice_round_question(round_obj, source, sequence, player_ids):
+    question, options = source
+    q = RoundQuestion.objects.create(
+        round=round_obj,
+        game_id=round_obj.game_id,
+        sequence=sequence,
+        question_type=Round.CHOICE,
+        choice_question=question,
+        question_text_snapshot=question.text,
+        target_place_start=1,
+        target_place_end=1,
+        status=RoundQuestion.PENDING,
+    )
+    RoundQuestionOption.objects.bulk_create([
+        RoundQuestionOption(
+            round_question=q,
+            source_option=option,
+            position=position,
+            text_snapshot=option.text,
+            is_correct_snapshot=option.is_correct,
+        )
+        for position, option in enumerate(options, start=1)
+    ])
+    RoundQuestionParticipant.objects.bulk_create([
+        RoundQuestionParticipant(round_question=q, player_id=player_id)
+        for player_id in sorted(set(player_ids))
+    ])
+    return q
+
+
+def _activate_question(question, activated_at):
+    question.status = RoundQuestion.ACTIVE
+    question.activated_at = activated_at
+    question.deadline_at = activated_at + RoundQuestion.ANSWER_WINDOW
+    question.save(update_fields=('status', 'activated_at', 'deadline_at'))
+    return question
 
 
 def create_round(game_or_id):
@@ -165,8 +228,18 @@ def start_round(round_or_id):
             question = RoundQuestion.objects.select_for_update().filter(round=round_obj, sequence=1).first()
             if question is None or question.status != RoundQuestion.PENDING:
                 raise _operation_error('invalid_state', 'The pending round has no initial pending question.')
-            if question.participants.count() != 3:
-                raise _operation_error('invalid_state', 'The initial question must include all three game players.')
+            if round_obj.round_type == Round.CITY_CAPTURE:
+                if question.participants.count() != 3 or question.question_type != Round.NUMERIC:
+                    raise _operation_error('invalid_state', 'A city-capture question must include all three players and be numeric.')
+            elif round_obj.round_type in (Round.BATTLE, Round.CAPITAL_ATTACK):
+                participant_ids = set(question.participants.values_list('pk', flat=True))
+                expected_ids = {round_obj.attacker_id, round_obj.defender_id}
+                if participant_ids != expected_ids or question.question_type != Round.CHOICE:
+                    raise _operation_error('invalid_state', 'A battle must begin with a choice question for its two participants.')
+                if question.options.count() != 4 or question.options.filter(is_correct_snapshot=True).count() != 1:
+                    raise _operation_error('invalid_state', 'The initial choice question must have four options and one correct answer.')
+            else:
+                raise _operation_error('invalid_state', 'This round type cannot be started through the round service.')
             if round_obj.round_type == Round.CITY_CAPTURE and round_obj.free_territories_at_start is None:
                 free_count = Territory.objects.filter(game_id=round_obj.game_id, owner__isnull=True).count()
                 if free_count == 0:
@@ -177,10 +250,7 @@ def start_round(round_or_id):
                 question.target_place_end = round_obj.ranking_places_required
                 question.save(update_fields=('target_place_end',))
             now = timezone.now()
-            question.status = RoundQuestion.ACTIVE
-            question.activated_at = now
-            question.deadline_at = now + RoundQuestion.ANSWER_WINDOW
-            question.save(update_fields=('status', 'activated_at', 'deadline_at'))
+            _activate_question(question, now)
             round_obj.status = Round.ACTIVE
             round_obj.started_at = now
             round_obj.save(update_fields=('status', 'started_at'))
@@ -227,6 +297,8 @@ def submit_answer(round_question_or_id, player_or_id, value):
                 raise _operation_error('question_not_found', 'The round question does not exist.')
             if round_obj.status != Round.ACTIVE or question.status != RoundQuestion.ACTIVE:
                 raise _operation_error('invalid_state', 'Answers are accepted only for the current active question.')
+            if question.question_type != Round.NUMERIC:
+                raise _operation_error('invalid_state', 'Use the choice-answer operation for a choice question.')
             player = GamePlayer.objects.filter(pk=player_id, game_id=game.pk).first()
             if player is None:
                 if not GamePlayer.objects.filter(pk=player_id).exists():
@@ -250,6 +322,79 @@ def submit_answer(round_question_or_id, player_or_id, value):
                 numeric_value=parsed,
                 absolute_error=abs(parsed - question.correct_answer_snapshot),
                 is_correct=(parsed == question.correct_answer_snapshot),
+                points_awarded=0,
+                submitted_at=now,
+            )
+            answer.save(force_insert=True)
+            return answer
+    except RoundOperationError:
+        raise
+    except IntegrityError as exc:
+        if _accepted_answer_exists(question_id, player_id):
+            raise _operation_error('already_answered', 'This player already has an accepted answer.') from exc
+        raise _operation_error('concurrent_access', 'Another round operation changed this question; retry.') from exc
+    except OperationalError as exc:
+        if _accepted_answer_exists(question_id, player_id):
+            raise _operation_error('already_answered', 'This player already has an accepted answer.') from exc
+        raise _operation_error('concurrent_access', 'The database is busy; retry this answer.') from exc
+    except ValidationError as exc:
+        if _accepted_answer_exists(question_id, player_id):
+            raise _operation_error('already_answered', 'This player already has an accepted answer.') from exc
+        raise _operation_error('invalid_input', str(exc)) from exc
+
+
+def submit_choice_answer(round_question_or_id, player_or_id, option_or_id):
+    """Record one choice by its source option, matched against this question's snapshot."""
+    question_id = _pk(round_question_or_id)
+    player_id = _pk(player_or_id)
+    option_id = _pk(option_or_id)
+    try:
+        with transaction.atomic():
+            RoundQuestion.objects.filter(pk=question_id, status=RoundQuestion.ACTIVE).update(
+                sequence=F('sequence'),
+            )
+            question_ref = RoundQuestion.objects.filter(pk=question_id).values('round_id', 'game_id').first()
+            if question_ref is None:
+                raise _operation_error('question_not_found', 'The round question does not exist.')
+            game = Game.objects.select_for_update().filter(pk=question_ref['game_id']).first()
+            _active_game_or_error(game)
+            round_obj = Round.objects.select_for_update().filter(pk=question_ref['round_id']).first()
+            question = RoundQuestion.objects.select_for_update().filter(pk=question_id).first()
+            if round_obj is None or question is None:
+                raise _operation_error('question_not_found', 'The round question does not exist.')
+            if round_obj.round_type not in (Round.BATTLE, Round.CAPITAL_ATTACK) or question.question_type != Round.CHOICE:
+                raise _operation_error('invalid_state', 'Choice answers are accepted only for an active battle choice question.')
+            if round_obj.status != Round.ACTIVE or question.status != RoundQuestion.ACTIVE:
+                raise _operation_error('invalid_state', 'Answers are accepted only for the current active question.')
+            player = GamePlayer.objects.filter(pk=player_id, game_id=game.pk).first()
+            if player is None:
+                if not GamePlayer.objects.filter(pk=player_id).exists():
+                    raise _operation_error('player_not_found', 'The player record does not exist.')
+                raise _operation_error('not_participant', 'The player does not belong to this game.')
+            if not question.participants.filter(pk=player.pk).exists():
+                raise _operation_error('not_participant', 'The player is not part of this question.')
+            now = timezone.now()
+            if question.deadline_at is None:
+                raise _operation_error('invalid_state', 'The active question has no deadline.')
+            if now >= question.deadline_at:
+                raise _operation_error('deadline_closed', 'The ten-second answer window has closed.')
+            if RoundAnswer.objects.filter(round_question=question, player=player).exists():
+                raise _operation_error('already_answered', 'This player already has an accepted answer.')
+            if not AnswerOption.objects.filter(pk=option_id).exists():
+                raise _operation_error('invalid_input', 'The selected option does not exist.')
+            snapshot_option = RoundQuestionOption.objects.filter(
+                round_question=question,
+                source_option_id=option_id,
+            ).first()
+            if snapshot_option is None:
+                raise _operation_error('invalid_input', 'The selected option does not belong to this question snapshot.')
+            answer = RoundAnswer(
+                round=round_obj,
+                round_question=question,
+                player=player,
+                selected_option_id=option_id,
+                selected_round_question_option=snapshot_option,
+                is_correct=snapshot_option.is_correct_snapshot,
                 points_awarded=0,
                 submitted_at=now,
             )
@@ -377,6 +522,120 @@ def _complete_round(round_obj, now, first_id, second_id, reason=''):
         create_capture_rights_for_completed_round(round_obj)
 
 
+def _complete_battle(round_obj, now, winner_id=None, reason=''):
+    """Settle a battle and its score/territory changes in the caller's transaction."""
+    territory = Territory.objects.select_for_update().filter(pk=round_obj.target_territory_id).first()
+    if territory is None or territory.game_id != round_obj.game_id or territory.owner_id != round_obj.defender_id:
+        raise _operation_error('battle_target_changed', 'The battle target is no longer owned by its recorded defender.')
+    if round_obj.round_type == Round.CAPITAL_ATTACK:
+        capital = round_obj.target_capital
+        if capital is None or capital.territory_id != territory.pk or capital.player_id != round_obj.defender_id:
+            raise _operation_error('battle_target_changed', 'The recorded capital no longer matches the battle target.')
+
+    round_obj.resolved_first_id = winner_id
+    round_obj.resolved_second_id = None
+    round_obj.winner_id = winner_id
+    round_obj.runner_up_id = None
+    round_obj.status = Round.COMPLETED
+    round_obj.completed_at = now
+    round_obj.finished_at = now
+    round_obj.completion_reason = reason
+    round_obj.victory_points_awarded = 0
+    round_obj.capture_points_awarded = 0
+    round_obj.winner_score_before = None
+    round_obj.winner_score_after = None
+    round_obj.target_score_before = None
+    round_obj.target_score_after = None
+
+    if winner_id is not None:
+        winner = GamePlayer.objects.select_for_update().get(pk=winner_id, game_id=round_obj.game_id)
+        round_obj.winner_score_before = winner.score
+        round_obj.victory_points_awarded = VICTORY_BONUS
+        award = VICTORY_BONUS
+        if round_obj.round_type == Round.BATTLE and winner_id == round_obj.attacker_id:
+            round_obj.target_score_before = territory.score
+            round_obj.target_score_after = territory.score + 1
+            round_obj.capture_points_awarded = round_obj.target_score_after
+            award += round_obj.capture_points_awarded
+            territory.owner_id = round_obj.attacker_id
+            territory.score = round_obj.target_score_after
+            territory.save(update_fields=('owner', 'score'))
+        round_obj.winner_score_after = winner.score + award
+        winner.score = round_obj.winner_score_after
+        winner.save(update_fields=('score',))
+
+    round_obj.save(update_fields=(
+        'resolved_first', 'resolved_second', 'winner', 'runner_up', 'status',
+        'completed_at', 'finished_at', 'completion_reason', 'victory_points_awarded',
+        'capture_points_awarded', 'winner_score_before', 'winner_score_after',
+        'target_score_before', 'target_score_after',
+    ))
+
+
+def _advance_battle(round_obj, question, now):
+    if question.question_type == Round.CHOICE:
+        correct_count = RoundAnswer.objects.filter(round_question=question, is_correct=True).count()
+        if correct_count == 1:
+            winner_id = RoundAnswer.objects.get(round_question=question, is_correct=True).player_id
+            _complete_battle(round_obj, now, winner_id=winner_id)
+            return round_obj
+        next_type = Round.NUMERIC if correct_count == 2 else Round.CHOICE
+        if question.sequence >= RoundQuestion.MAX_QUESTIONS:
+            _complete_battle(round_obj, now, reason=Round.REASON_NO_WINNER_QUESTION_LIMIT)
+            return round_obj
+        if next_type == Round.NUMERIC:
+            source = _choose_question(round_obj.game_id)
+        else:
+            source = _choose_choice_question(round_obj.game_id)
+        if source is None:
+            _complete_battle(round_obj, now, reason=Round.REASON_NO_WINNER_BANK_EXHAUSTED)
+            return round_obj
+        participants = list(question.participants.values_list('pk', flat=True))
+        if next_type == Round.NUMERIC:
+            next_question = _create_round_question(
+                round_obj,
+                source,
+                sequence=question.sequence + 1,
+                player_ids=participants,
+                place_start=1,
+                place_end=1,
+            )
+        else:
+            next_question = _create_choice_round_question(
+                round_obj,
+                source,
+                sequence=question.sequence + 1,
+                player_ids=participants,
+            )
+    elif question.question_type == Round.NUMERIC:
+        first_id, _second_id, tie_ids, _tie_start, _tie_end, _incomplete = _resolve_question(question, round_obj)
+        if first_id is not None:
+            _complete_battle(round_obj, now, winner_id=first_id)
+            return round_obj
+        if question.sequence >= RoundQuestion.MAX_QUESTIONS:
+            _complete_battle(round_obj, now, reason=Round.REASON_NO_WINNER_QUESTION_LIMIT)
+            return round_obj
+        source = _choose_question(round_obj.game_id)
+        if source is None:
+            _complete_battle(round_obj, now, reason=Round.REASON_NO_WINNER_BANK_EXHAUSTED)
+            return round_obj
+        if tie_ids is None:
+            tie_ids = list(question.participants.values_list('pk', flat=True))
+        next_question = _create_round_question(
+            round_obj,
+            source,
+            sequence=question.sequence + 1,
+            player_ids=tie_ids,
+            place_start=1,
+            place_end=1,
+        )
+    else:
+        raise _operation_error('invalid_state', 'The active battle question has an invalid type.')
+
+    _activate_question(next_question, timezone.now())
+    return round_obj
+
+
 def advance_round(round_or_id):
     """Explicitly process a ready question and either activate a tie-break or finish."""
     round_id = _pk(round_or_id)
@@ -404,6 +663,9 @@ def advance_round(round_or_id):
             question.status = RoundQuestion.COMPLETED
             question.completed_at = now
             question.save(update_fields=('status', 'completed_at'))
+
+            if round_obj.round_type in (Round.BATTLE, Round.CAPITAL_ATTACK):
+                return _advance_battle(round_obj, question, now)
 
             first_id, second_id, tie_ids, tie_start, tie_end, incomplete = _resolve_question(question, round_obj)
             round_obj.resolved_first_id = first_id
